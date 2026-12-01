@@ -16,10 +16,19 @@ add_library(TracyXCore
 target_compile_features(TracyXCore PUBLIC cxx_std_20)
 target_include_directories(TracyXCore PUBLIC include)
 target_compile_options(TracyXCore PUBLIC $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+if(WIN32)
+    target_sources(TracyXCore PRIVATE src/LiveFrameBridge.cpp)
+endif()
 
 add_executable(TracyXCoreTests tests/CoreTests.cpp)
 target_link_libraries(TracyXCoreTests PRIVATE TracyXCore)
 add_test(NAME TracyXCoreTests COMMAND TracyXCoreTests)
+if(WIN32)
+    add_executable(TracyXLiveFrameBridgeTests tests/LiveFrameBridgeTests.cpp agent/LiveFrameReader.cpp)
+    target_link_libraries(TracyXLiveFrameBridgeTests PRIVATE TracyXCore advapi32)
+    add_test(NAME TracyXLiveFrameBridgeTests COMMAND TracyXLiveFrameBridgeTests)
+    set_tests_properties(TracyXLiveFrameBridgeTests PROPERTIES TIMEOUT 15)
+endif()
 
 option(TRACYX_BUILD_PROBES "Build M0 profiling targets" ON)
 if(WIN32 AND TRACYX_BUILD_PROBES)
@@ -103,7 +112,7 @@ if(WIN32 AND TRACYX_DX_TIMING_ROOT)
         MAP_IMPORTED_CONFIG_MINSIZEREL Release
         MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release
     )
-    add_executable(TracyXAgent agent/Agent.cpp)
+    add_executable(TracyXAgent agent/Agent.cpp agent/LiveFrameReader.cpp)
     target_compile_features(TracyXAgent PRIVATE cxx_std_20)
     target_include_directories(TracyXAgent PRIVATE
         "${TRACYX_DX_TIMING_ROOT}/include"

@@ -116,6 +116,7 @@ void View::ZoomToPrevFrame()
             frame--;
             const auto fbegin = m_worker.GetFrameBegin( *m_frames, frame );
             const auto fend = m_worker.GetFrameEnd( *m_frames, frame );
+            SelectTracyXFrame( *m_frames, static_cast<int>( frame ) );
             ZoomToRange( fbegin, fend );
         }
     }
@@ -146,6 +147,7 @@ void View::ZoomToNextFrame()
 
     const auto fbegin = m_worker.GetFrameBegin( *m_frames, frame );
     const auto fend = m_worker.GetFrameEnd( *m_frames, frame );
+    SelectTracyXFrame( *m_frames, static_cast<int>( frame ) );
     ZoomToRange( fbegin, fend );
 }
 

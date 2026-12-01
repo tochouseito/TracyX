@@ -174,6 +174,8 @@ void View::DrawTimelineFrames( const FrameData& frames )
                 }
 
                 if( activeFrameSet ) m_frameHover = i;
+                if( activeFrameSet && IsMouseClicked( ImGuiMouseButton_Left ) && !ImGui::GetIO().KeyCtrl )
+                    SelectTracyXFrame( frames, i );
             }
         }
 
@@ -242,7 +244,7 @@ void View::DrawTimelineFrames( const FrameData& frames )
         if( fsz - 7 <= tx )
         {
             static char tmp[256];
-            sprintf( tmp, "%s (%s)", RealToString( i ), TimeToString( ftime ) );
+            sprintf( tmp, "%s (%s)", RealToString( GetFrameNumber( frames, i ) ), TimeToString( ftime ) );
             buf = tmp;
             tx = ImGui::CalcTextSize( buf ).x;
         }

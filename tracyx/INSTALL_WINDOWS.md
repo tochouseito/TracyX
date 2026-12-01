@@ -40,6 +40,10 @@ Probe が先に終了する場合は Frame 数を増やす。Viewer の「TracyX
 | System | Light + Agent の DX ETW／PresentMon | ETW 権限。PresentMon 指標には SDK Service |
 | Deep | System + 対象アプリの PIX Capture | PIX、WinPixEventRuntime、Capture に応じた権限 |
 
+新しく組み込む Windows アプリでは `tracyx/LiveFrameBridge.hpp` と `tracyx/src/LiveFrameBridge.cpp` を使うと、対象アプリから計測ファイルを書き出さずに FrameMark の QPC を Agent へ渡せます。`FrameMark` の直前と直後の QPC、単調増加する Frame ID、系列 ID を `LiveFrameBridge::Push()` に渡します。対象アプリと Agent は同じログオンセッションで実行します。Agent を後から接続でき、未接続時や Queue の上限に達したときは計測点を破棄して処理を続けます。Viewer では従来と同じ Session を開けます。既存 Probe は `frame-anchors.jsonl` 方式にも対応します。
+
+CueEngine の計測では、Viewer の Frame バーからフレームを選ぶと `Frame Details` に同じ番号の CPU 区間、GPU Pass、PresentMon を表示します。Live 接続と保存済み Session に対応します。GPU Pass と PresentMon の計測結果は到着後に表示されます。
+
 PIX／PresentMon の依存がない場合は利用不可理由を記録し、可能な計測を続ける。Agent の対象 PID が無効、別のログオンセッション、または既に収集中なら Agent は理由を stderr に表示して終了する。Viewer が Live Pipe に接続できない場合はアクセス拒否またはプロトコル不一致を表示する。保存失敗では Agent は非ゼロで終了し、対象アプリは停止しない。`session.json` は最後に置き換えるため、以前の有効なセッションを上書きする途中で失敗しても、以前のイベントファイルを参照し続ける。容量上限時は古いイベントを退避し、ETW loss と Agent drop を区別して表示する。
 
 ## ソースからの Release ビルドと ZIP 作成

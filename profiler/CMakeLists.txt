@@ -364,6 +364,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     md4c
 )
 target_sources(${PROJECT_NAME} PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/src/tracyx/CueFrameDetails.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/tracyx/TracyXPanel.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../tracyx/src/Comparison.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../tracyx/src/Clock.cpp
@@ -377,6 +378,7 @@ if(WIN32)
 endif()
 if(MSVC)
     set_source_files_properties(
+        ${CMAKE_CURRENT_LIST_DIR}/src/tracyx/CueFrameDetails.cpp
         ${CMAKE_CURRENT_LIST_DIR}/src/tracyx/TracyXPanel.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../tracyx/src/Comparison.cpp
         ${CMAKE_CURRENT_LIST_DIR}/../tracyx/src/Clock.cpp

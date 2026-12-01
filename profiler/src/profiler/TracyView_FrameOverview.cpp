@@ -131,7 +131,8 @@ void View::DrawFrames()
 
                     TextDisabledUnformatted( "Frames:" );
                     ImGui::SameLine();
-                    ImGui::Text( "%s - %s (%s)", RealToString( sel ), RealToString( sel + g - 1 ), RealToString( g ) );
+                    ImGui::Text( "%s - %s (%s)", RealToString( GetFrameNumber( *m_frames, sel ) ),
+                        RealToString( GetFrameNumber( *m_frames, sel + g - 1 ) ), RealToString( g ) );
                     ImGui::Separator();
                     TextFocused( "Max frame time:", TimeToString( f ) );
                     ImGui::SameLine();
@@ -214,6 +215,7 @@ void View::DrawFrames()
                 {
                     if( IsMouseClicked( ImGuiMouseButton_Left ) )
                     {
+                        SelectTracyXFrame( *m_frames, group == 1 ? sel : -1 );
                         m_viewMode = ViewMode::Paused;
                         m_viewModeHeuristicTry = false;
                         m_zoomAnim.active = false;

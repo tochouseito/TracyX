@@ -818,6 +818,8 @@ bool View::DrawImpl()
     }
 
     if( !m_frames ) m_frames = m_worker.GetFramesBase();
+    if( !m_tracyxPanel ) m_tracyxPanel = std::make_unique<tracyx_viewer::Panel>();
+    m_tracyxPanel->PrepareFrames( m_worker );
 
     const auto th = ImGui::GetTextLineHeight();
     float bw = 0;
@@ -1072,6 +1074,7 @@ bool View::DrawImpl()
                 if( ImGui::Selectable( GetFrameSetName( *fd ), isSelected ) )
                 {
                     m_frames = fd;
+                    SelectTracyXFrame( *m_frames, -1 );
                     if( s_config.achievements && fd->name != 0 ) Achieve( "addFrameSets" );
                 }
                 if( isSelected )
@@ -1085,14 +1088,32 @@ bool View::DrawImpl()
         }
         if( ImGui::BeginPopup( "GoToFramePopup" ) )
         {
-            static int frameNum = 1;
-            const bool mainFrameSet = m_frames->name == 0;
-            const auto numFrames = mainFrameSet ? m_frames->frames.size() - 1 : m_frames->frames.size();
-            const auto frameOffset = mainFrameSet ? 0 : 1;
+            const bool cueIds = m_tracyxPanel->UsesCueFrameIds( m_worker, *m_frames );
             ImGui::SetNextItemWidth( 120 * GetScale() );
-            const bool clicked = ImGui::InputInt( "##goToFrame", &frameNum, 1, 100, ImGuiInputTextFlags_EnterReturnsTrue );
-            frameNum = std::min( std::max( frameNum, 1 ), int( numFrames ) );
-            if( clicked ) ZoomToRange( m_worker.GetFrameBegin( *m_frames, frameNum - frameOffset ), m_worker.GetFrameEnd( *m_frames, frameNum - frameOffset ) );
+            if( cueIds )
+            {
+                static uint64_t cueFrameNum = 1;
+                const bool entered = ImGui::InputScalar( "CueEngine Frame", ImGuiDataType_U64, &cueFrameNum,
+                    nullptr, nullptr, nullptr, ImGuiInputTextFlags_EnterReturnsTrue );
+                const auto index = m_tracyxPanel->FindFrameIndex( m_worker, *m_frames, cueFrameNum );
+                if( index < 0 ) ImGui::TextDisabled( "Frame ID is not in this capture." );
+                else if( entered )
+                {
+                    SelectTracyXFrame( *m_frames, index );
+                    ZoomToRange( m_worker.GetFrameBegin( *m_frames, index ), m_worker.GetFrameEnd( *m_frames, index ) );
+                    ImGui::CloseCurrentPopup();
+                }
+            }
+            else
+            {
+                static int frameNum = 1;
+                const bool mainFrameSet = m_frames->name == 0;
+                const auto numFrames = mainFrameSet ? m_frames->frames.size() - 1 : m_frames->frames.size();
+                const auto frameOffset = mainFrameSet ? 0 : 1;
+                const bool entered = ImGui::InputInt( "##goToFrame", &frameNum, 1, 100, ImGuiInputTextFlags_EnterReturnsTrue );
+                frameNum = std::min( std::max( frameNum, 1 ), int( numFrames ) );
+                if( entered ) ZoomToRange( m_worker.GetFrameBegin( *m_frames, frameNum - frameOffset ), m_worker.GetFrameEnd( *m_frames, frameNum - frameOffset ) );
+            }
             ImGui::EndPopup();
         }
     }
@@ -1212,7 +1233,6 @@ bool View::DrawImpl()
     ImGui::End();
     ImGui::End();
 
-    if( !m_tracyxPanel ) m_tracyxPanel = std::make_unique<tracyx_viewer::Panel>();
     m_tracyxPanel->Draw( m_filename, m_worker, m_frames, m_vd.zvStart, m_vd.zvEnd, m_frameHover,
         [this]( int64_t begin, int64_t end ) { ZoomToRange( begin, end ); } );
 

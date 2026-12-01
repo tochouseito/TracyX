@@ -2,6 +2,7 @@
 #include "tracyx/Clock.hpp"
 #include "tracyx/LiveProtocol.hpp"
 #include "tracyx/Session.hpp"
+#include "LiveFrameReader.hpp"
 #ifdef TRACYX_HAS_PRESENTMON
 #include "PresentMonAdapter.hpp"
 #endif
@@ -75,6 +76,7 @@ struct AgentState
     std::atomic<uint64_t> presentMonFrames{ 0 };
     std::atomic<uint64_t> presentMonDropped{ 0 };
     std::string presentMonError;
+    std::mutex anchorMutex;
     std::unordered_map<uint64_t, uint64_t> lastFrameBySeries;
     std::mutex eventMutex;
     std::unique_ptr<DxTimingCaptureEventHandler> handler;
@@ -460,29 +462,41 @@ ULONG EnableProvider( TRACEHANDLE session, const GUID& guid, ULONGLONG keywords,
         TRACE_LEVEL_VERBOSE, 0, 0, INFINITE, nullptr );
 }
 
+/// @brief File と Pipe を同じ経路へ集約し、重複や逆行を Viewer へ渡さない
+void AcceptAnchor( AgentState& state, const tracyx::FrameAnchorRecord& anchor )
+{
+    std::lock_guard lock( state.anchorMutex );
+    auto previous = state.lastFrameBySeries.find( anchor.seriesId );
+    if( previous == state.lastFrameBySeries.end() )
+    {
+        // 計測対象から受け付ける系列数を制限し、Session の状態を有界にする。
+        if( state.lastFrameBySeries.size() >= 64 ) return;
+        state.lastFrameBySeries.emplace( anchor.seriesId, anchor.frameId );
+    }
+    else
+    {
+        if( anchor.frameId <= previous->second ) return;
+        state.bridgeMissing.fetch_add( anchor.frameId - previous->second - 1 );
+        previous->second = anchor.frameId;
+    }
+    tracyx::Event event;
+    event.source = tracyx::Source::Bridge;
+    event.kind = tracyx::EventKind::FrameAnchor;
+    event.clock = tracyx::ClockDomain::WindowsQpc;
+    event.rawTimestamp = anchor.qpcBefore;
+    event.rawEndTimestamp = anchor.qpcAfter;
+    event.process = state.session.manifest.process;
+    event.frameLinks.push_back( { anchor.frameId, tracyx::LinkStrength::Explicit, anchor.seriesId } );
+    event.label = "FrameMark QPC anchor";
+    state.Push( std::move( event ) );
+}
+
 void ReadAnchors( AgentState& state, const std::filesystem::path& file, size_t& next )
 {
     std::vector<tracyx::FrameAnchorRecord> anchors;
     std::string error;
     if( !tracyx::LoadFrameAnchors( file, anchors, error ) ) return;
-    for( ; next < anchors.size(); ++next )
-    {
-        const auto& anchor = anchors[next];
-        auto& previous = state.lastFrameBySeries[anchor.seriesId];
-        if( previous != 0 && anchor.frameId > previous + 1 )
-            state.bridgeMissing.fetch_add( anchor.frameId - previous - 1 );
-        previous = anchor.frameId;
-        tracyx::Event event;
-        event.source = tracyx::Source::Bridge;
-        event.kind = tracyx::EventKind::FrameAnchor;
-        event.clock = tracyx::ClockDomain::WindowsQpc;
-        event.rawTimestamp = anchor.qpcBefore;
-        event.rawEndTimestamp = anchor.qpcAfter;
-        event.process = state.session.manifest.process;
-        event.frameLinks.push_back( { anchor.frameId, tracyx::LinkStrength::Explicit, anchor.seriesId } );
-        event.label = "FrameMark QPC anchor";
-        state.Push( std::move( event ) );
-    }
+    for( ; next < anchors.size(); ++next ) AcceptAnchor( state, anchors[next] );
 }
 
 void ReadDred( AgentState& state, const std::filesystem::path& file )
@@ -721,6 +735,10 @@ int wmain( int argc, wchar_t** argv )
             std::this_thread::sleep_for( std::chrono::milliseconds( 250 ) );
         }
     } );
+    std::jthread liveBridge( [&]( std::stop_token stop ) {
+        tracyx::ReadLiveFrameAnchors( state.session.manifest.process, targetLogonSid, stop,
+            [&]( const tracyx::FrameAnchorRecord& anchor ) { AcceptAnchor( state, anchor ); } );
+    } );
 
 #ifdef TRACYX_HAS_PRESENTMON
     std::thread presentMon( [&]() {
@@ -816,9 +834,11 @@ int wmain( int argc, wchar_t** argv )
         if( WaitForSingleObject( target, 100 ) == WAIT_OBJECT_0 ) break;
     }
     state.running.store( false );
+    liveBridge.request_stop();
     ControlTraceW( session, name.c_str(), &properties.properties, EVENT_TRACE_CONTROL_STOP );
     consumer.join();
     bridge.join();
+    liveBridge.join();
 #ifdef TRACYX_HAS_PRESENTMON
     presentMon.join();
 #endif

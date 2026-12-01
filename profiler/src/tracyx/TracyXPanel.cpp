@@ -291,6 +291,7 @@ void Panel::OpenPixCapture( size_t index )
 void Panel::Align( Worker& worker, const FrameData* frames )
 {
     m_lastFrames = frames;
+    m_checkedCueIdsForAlignment = frames && UsesCueFrameIds( worker, *frames );
     m_aligned.clear();
     m_frameIdByIndex.clear();
     m_unaligned = 0;
@@ -323,66 +324,42 @@ void Panel::Align( Worker& worker, const FrameData* frames )
         return;
     }
 
-    // Tracy の基底 Frame にある起動用イベントと、Capture 開始前の FrameMark を間隔で除く。
-    const auto sampleCount = std::min<size_t>( maxMatchCount - 1, 48 );
-    long double bestScore = std::numeric_limits<long double>::max();
-    size_t bestOffset = 0;
-    size_t bestFrameStart = 0;
-    const auto frameStartLimit = std::min<size_t>( 8, frameCount - sampleCount - 1 );
-    for( size_t frameStart = 0; frameStart <= frameStartLimit; ++frameStart )
+    // CueEngine の計測 ID が使える場合は、Capture の先頭位置や Frame の欠落に依存せずに結び付ける
+    std::vector<std::pair<size_t, const tracyx::Event*>> matches;
+    if( m_checkedCueIdsForAlignment )
     {
-        const auto matchCount = std::min<size_t>( frameCount - frameStart, anchors.size() );
-        for( size_t offset = 0; offset + matchCount <= anchors.size(); ++offset )
+        for( size_t index = 0; index < frameCount; ++index )
         {
-            std::vector<long double> deviations;
-            deviations.reserve( sampleCount );
-            for( size_t i = 0; i < sampleCount; ++i )
-            {
-                const auto left = anchors[offset + i];
-                const auto right = anchors[offset + i + 1];
-                if( right->frameLinks.front().frameId != left->frameLinks.front().frameId + 1 )
-                {
-                    deviations.clear();
-                    break;
-                }
-                const auto qpcDelta = static_cast<long double>( right->rawTimestamp - left->rawTimestamp ) *
-                    1'000'000'000.0L / m_session.manifest.qpcFrequency;
-                const auto tracyDelta = worker.GetFrameBegin( *frames, frameStart + i + 1 ) -
-                    worker.GetFrameBegin( *frames, frameStart + i );
-                deviations.push_back( std::abs( qpcDelta - tracyDelta ) );
-            }
-            if( deviations.size() != sampleCount ) continue;
-            std::sort( deviations.begin(), deviations.end() );
-            long double score = 0;
-            for( size_t i = 0; i < deviations.size() - std::min<size_t>( 2, deviations.size() - 1 ); ++i ) score += deviations[i];
-            if( score < bestScore ) { bestScore = score; bestOffset = offset; bestFrameStart = frameStart; }
+            const auto id = m_cueFrames.FrameId( worker, *frames, static_cast<int>( index ) );
+            if( id == 0 ) continue;
+            const auto anchor = std::lower_bound( anchors.begin(), anchors.end(), id,
+                []( const tracyx::Event* event, uint64_t id ) { return event->frameLinks.front().frameId < id; } );
+            if( anchor != anchors.end() && ( *anchor )->frameLinks.front().frameId == id )
+                matches.emplace_back( index, *anchor );
         }
     }
-    if( !std::isfinite( bestScore ) || bestScore / std::max<size_t>( 1, sampleCount - 2 ) > 2'000'000.0L )
+    if( matches.size() < 2 )
     {
-        m_status = "Frame sequence does not match QPC anchors";
-        return;
+        matches = MatchFrameIntervals( worker, *frames, anchors, maxMatchCount );
+        if( matches.empty() )
+        {
+            m_status = "Frame sequence does not match QPC anchors";
+            return;
+        }
     }
-    const auto mappedCount = std::min( frameCount - bestFrameStart, anchors.size() - bestOffset );
+
     m_frameIdByIndex.resize( frameCount );
-    size_t firstGood = 0;
-    while( firstGood + 1 < mappedCount )
+    tracyx::FrameCorrelator correlator;
+    for( const auto& [index, anchor] : matches )
     {
-        const auto qpcDelta = static_cast<long double>( anchors[bestOffset + firstGood + 1]->rawTimestamp -
-            anchors[bestOffset + firstGood]->rawTimestamp ) * 1'000'000'000.0L / m_session.manifest.qpcFrequency;
-        const auto tracyDelta = worker.GetFrameBegin( *frames, bestFrameStart + firstGood + 1 ) -
-            worker.GetFrameBegin( *frames, bestFrameStart + firstGood );
-        if( std::abs( qpcDelta - tracyDelta ) <= 2'000'000.0L ) break;
-        ++firstGood;
-    }
-    for( size_t i = firstGood; i < mappedCount; ++i )
-    {
-        const auto* anchor = anchors[bestOffset + i];
-        if( i > firstGood && anchor->frameLinks.front().frameId != anchors[bestOffset + i - 1]->frameLinks.front().frameId + 1 ) break;
-        const auto begin = worker.GetFrameBegin( *frames, bestFrameStart + i );
-        if( begin < 0 ) continue;
-        m_frameIdByIndex[bestFrameStart + i] = anchor->frameLinks.front().frameId;
-        if( fit.AddAnchor( { anchor->rawTimestamp, *anchor->rawEndTimestamp, static_cast<uint64_t>( begin ) } ) ) ++m_anchorCount;
+        const auto begin = worker.GetFrameBegin( *frames, index );
+        if( begin < 0 || !fit.AddAnchor( { anchor->rawTimestamp, *anchor->rawEndTimestamp, static_cast<uint64_t>( begin ) } ) ) continue;
+        ++m_anchorCount;
+        const auto id = anchor->frameLinks.front().frameId;
+        m_frameIdByIndex[index] = id;
+        const auto end = worker.GetFrameEnd( *frames, index );
+        if( end >= begin ) correlator.AddFrame( { id, m_session.manifest.process,
+            static_cast<uint64_t>( begin ), static_cast<uint64_t>( end ), m_seriesId } );
     }
     if( m_anchorCount < 2 )
     {
@@ -390,15 +367,6 @@ void Panel::Align( Worker& worker, const FrameData* frames )
         return;
     }
     m_residual = fit.MaxResidualNs();
-
-    tracyx::FrameCorrelator correlator;
-    for( size_t index = firstGood; index < mappedCount; ++index )
-    {
-        const auto begin = worker.GetFrameBegin( *frames, bestFrameStart + index );
-        const auto end = worker.GetFrameEnd( *frames, bestFrameStart + index );
-        if( begin >= 0 && end >= begin ) correlator.AddFrame( { anchors[bestOffset + index]->frameLinks.front().frameId,
-            m_session.manifest.process, static_cast<uint64_t>( begin ), static_cast<uint64_t>( end ), m_seriesId } );
-    }
 
     for( size_t index = 0; index < m_session.events.size(); ++index )
     {
@@ -428,6 +396,177 @@ void Panel::Align( Worker& worker, const FrameData* frames )
     m_status = "Tracy and ETW timestamps aligned";
 }
 
+std::vector<std::pair<size_t, const tracyx::Event*>> Panel::MatchFrameIntervals( const Worker& worker,
+    const FrameData& frames, const std::vector<const tracyx::Event*>& anchors, size_t maxMatchCount ) const
+{
+    // Frame ID が未記録の Capture は、従来どおり FrameMark の間隔から合わせる
+    const auto frameCount = worker.GetFrameCount( frames );
+    const auto sampleCount = std::min<size_t>( maxMatchCount - 1, 48 );
+    long double bestScore = std::numeric_limits<long double>::max();
+    size_t bestOffset = 0;
+    size_t bestFrameStart = 0;
+    const auto frameStartLimit = std::min<size_t>( 8, frameCount - sampleCount - 1 );
+    for( size_t frameStart = 0; frameStart <= frameStartLimit; ++frameStart )
+    {
+        const auto matchCount = std::min<size_t>( frameCount - frameStart, anchors.size() );
+        for( size_t offset = 0; offset + matchCount <= anchors.size(); ++offset )
+        {
+            std::vector<long double> deviations;
+            deviations.reserve( sampleCount );
+            for( size_t i = 0; i < sampleCount; ++i )
+            {
+                const auto left = anchors[offset + i];
+                const auto right = anchors[offset + i + 1];
+                if( right->frameLinks.front().frameId != left->frameLinks.front().frameId + 1 )
+                {
+                    deviations.clear();
+                    break;
+                }
+                const auto qpcDelta = static_cast<long double>( right->rawTimestamp - left->rawTimestamp ) *
+                    1'000'000'000.0L / m_session.manifest.qpcFrequency;
+                const auto tracyDelta = worker.GetFrameBegin( frames, frameStart + i + 1 ) -
+                    worker.GetFrameBegin( frames, frameStart + i );
+                deviations.push_back( std::abs( qpcDelta - tracyDelta ) );
+            }
+            if( deviations.size() != sampleCount ) continue;
+            std::sort( deviations.begin(), deviations.end() );
+            long double score = 0;
+            for( size_t i = 0; i < deviations.size() - std::min<size_t>( 2, deviations.size() - 1 ); ++i ) score += deviations[i];
+            if( score < bestScore ) { bestScore = score; bestOffset = offset; bestFrameStart = frameStart; }
+        }
+    }
+    if( !std::isfinite( bestScore ) || bestScore / std::max<size_t>( 1, sampleCount - 2 ) > 2'000'000.0L )
+    {
+        return {};
+    }
+    const auto mappedCount = std::min( frameCount - bestFrameStart, anchors.size() - bestOffset );
+    size_t firstGood = 0;
+    while( firstGood + 1 < mappedCount )
+    {
+        const auto qpcDelta = static_cast<long double>( anchors[bestOffset + firstGood + 1]->rawTimestamp -
+            anchors[bestOffset + firstGood]->rawTimestamp ) * 1'000'000'000.0L / m_session.manifest.qpcFrequency;
+        const auto tracyDelta = worker.GetFrameBegin( frames, bestFrameStart + firstGood + 1 ) -
+            worker.GetFrameBegin( frames, bestFrameStart + firstGood );
+        if( std::abs( qpcDelta - tracyDelta ) <= 2'000'000.0L ) break;
+        ++firstGood;
+    }
+    std::vector<std::pair<size_t, const tracyx::Event*>> matches;
+    for( size_t i = firstGood; i < mappedCount; ++i )
+    {
+        const auto* anchor = anchors[bestOffset + i];
+        if( i > firstGood && anchor->frameLinks.front().frameId != anchors[bestOffset + i - 1]->frameLinks.front().frameId + 1 ) break;
+        matches.emplace_back( bestFrameStart + i, anchor );
+    }
+    return matches;
+}
+
+void Panel::PrepareFrames( const Worker& worker )
+{
+    m_cueFrames.Update( worker );
+}
+
+uint64_t Panel::DisplayFrameId( const Worker& worker, const FrameData& frames, int index ) const
+{
+    return m_cueFrames.FrameId( worker, frames, index );
+}
+
+bool Panel::UsesCueFrameIds( const Worker& worker, const FrameData& frames ) const
+{
+    return &frames == worker.GetFramesBase() && m_cueFrames.HasFrameIds();
+}
+
+int Panel::FindFrameIndex( const Worker& worker, const FrameData& frames, uint64_t id ) const
+{
+    const auto* cpu = m_cueFrames.CpuSpans( id );
+    if( !cpu || !( *cpu )[2] ) return -1;
+    const auto start = ( *cpu )[2]->begin;
+    const auto upper = std::upper_bound( frames.frames.begin(), frames.frames.end(), start,
+        []( int64_t time, const auto& frame ) { return time < frame.start; } );
+    if( upper == frames.frames.begin() ) return -1;
+    const int index = static_cast<int>( upper - frames.frames.begin() - 1 );
+    return DisplayFrameId( worker, frames, index ) == id ? index : -1;
+}
+
+void Panel::SelectFrame( const FrameData& frames, int index )
+{
+    m_selectedFrames = &frames;
+    m_selectedFrame = index;
+    m_focusFrameDetails = true;
+}
+
+void Panel::DrawFrameDetails( const Worker& worker )
+{
+    if( m_selectedFrame < 0 || !m_selectedFrames ) return;
+    const auto id = DisplayFrameId( worker, *m_selectedFrames, m_selectedFrame );
+    if( id == 0 ) return;
+
+    const auto* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos( { viewport->WorkPos.x + std::max( 0.0f, viewport->WorkSize.x - 416.0f ),
+        viewport->WorkPos.y + 120.0f }, ImGuiCond_FirstUseEver );
+    ImGui::SetNextWindowSize( { 400, 490 }, ImGuiCond_FirstUseEver );
+    if( std::exchange( m_focusFrameDetails, false ) ) ImGui::SetNextWindowFocus();
+    bool open = true;
+    if( ImGui::Begin( "Frame Details", &open ) )
+    {
+        const auto timing = []( const char* label, double milliseconds ) {
+            ImGui::Text( "%s  %.3f ms", label, milliseconds );
+        };
+        const auto metric = [&]( const char* label, const std::optional<uint64_t>& nanoseconds ) {
+            if( nanoseconds ) timing( label, *nanoseconds / 1'000'000.0 );
+        };
+
+        ImGui::Text( "CueEngine Frame %llu", static_cast<unsigned long long>( id ) );
+        ImGui::SeparatorText( "CPU" );
+        const auto* cpu = m_cueFrames.CpuSpans( id );
+        constexpr const char* names[] = { "Main", "Update", "Render", "DXGI.Present" };
+        for( size_t i = 0; i < std::size( names ); ++i )
+        {
+            if( cpu && ( *cpu )[i] )
+            {
+                const auto& span = *( *cpu )[i];
+                timing( names[i], ( span.end - span.begin ) / 1'000'000.0 );
+            }
+            else ImGui::TextDisabled( "%s  unavailable", names[i] );
+        }
+
+        ImGui::SeparatorText( "GPU Passes" );
+        const auto& passes = m_cueFrames.GpuPasses( worker, id );
+        for( const auto& pass : passes ) timing( pass.name.c_str(), pass.milliseconds );
+        if( passes.empty() ) ImGui::TextDisabled( "No GPU pass samples for this frame." );
+
+        ImGui::SeparatorText( "PresentMon" );
+        bool foundPresent = false;
+        if( m_lastFrames == m_selectedFrames && cpu && ( *cpu )[2] && cpu->back() )
+        {
+            const auto& render = *( *cpu )[2];
+            const auto& span = *cpu->back();
+            // 表示完了は後続 Frame にまたがるため、Present 開始だけを CPU 区間と照合する
+            constexpr int64_t maxTolerance = 1'000'000;
+            auto item = std::lower_bound( m_aligned.begin(), m_aligned.end(), std::max( render.begin, span.begin - maxTolerance ),
+                []( const AlignedEvent& event, int64_t begin ) { return event.begin < begin; } );
+            for( ; item != m_aligned.end() && item->begin < render.end && item->begin <= span.end + maxTolerance; ++item )
+            {
+                const auto& event = m_session.events[item->index];
+                if( event.source != tracyx::Source::PresentMon || event.kind != tracyx::EventKind::Present ) continue;
+                const auto tolerance = static_cast<int64_t>( std::min( item->uncertainty, static_cast<uint64_t>( maxTolerance ) ) );
+                if( item->begin < span.begin - tolerance || item->begin > span.end + tolerance ) continue;
+                if( foundPresent ) ImGui::Separator();
+                foundPresent = true;
+                ImGui::TextUnformatted( event.displayStatus == tracyx::DisplayStatus::Dropped ? "Dropped" :
+                    event.displayStatus == tracyx::DisplayStatus::Displayed ? "Displayed" : "Display status unavailable" );
+                metric( "Display interval", event.displayIntervalNs );
+                metric( "GPU busy", event.gpuBusyNs );
+                metric( "Display latency", event.displayLatencyNs );
+                if( event.rawEndTimestamp && event.displayStatus == tracyx::DisplayStatus::Displayed )
+                    timing( "Present to display", ( item->end - item->begin ) / 1'000'000.0 );
+            }
+        }
+        if( !foundPresent ) ImGui::TextDisabled( "No matched PresentMon event for this frame." );
+    }
+    ImGui::End();
+    if( !open ) m_selectedFrame = -1;
+}
+
 void Panel::Draw( const std::string& traceFile, Worker& worker, const FrameData* frames,
     int64_t viewBegin, int64_t viewEnd, int frameHover,
     const std::function<void( int64_t, int64_t )>& zoom )
@@ -454,7 +593,8 @@ void Panel::Draw( const std::string& traceFile, Worker& worker, const FrameData*
             if( m_loaded ) Align( worker, frames );
         }
     }
-    if( m_loaded && frames != m_lastFrames ) Align( worker, frames );
+    if( m_loaded && ( frames != m_lastFrames ||
+        ( frames && !m_checkedCueIdsForAlignment && UsesCueFrameIds( worker, *frames ) ) ) ) Align( worker, frames );
 
     if( traceFile.empty() && !m_livePositioned )
     {
@@ -478,7 +618,12 @@ void Panel::Draw( const std::string& traceFile, Worker& worker, const FrameData*
     }
     if( m_loaded && m_anchorCount == 0 && frames && worker.GetFrameCount( *frames ) >= 2 ) Align( worker, frames );
     ImGui::TextUnformatted( m_status.c_str() );
-    if( !m_loaded ) { ImGui::End(); return; }
+    if( !m_loaded )
+    {
+        ImGui::End();
+        DrawFrameDetails( worker );
+        return;
+    }
     if( ImGui::CollapsingHeader( "Compare sessions" ) )
     {
         ImGui::InputText( "Before session directory", m_comparePath.data(), m_comparePath.size() );
@@ -892,6 +1037,7 @@ void Panel::Draw( const std::string& traceFile, Worker& worker, const FrameData*
         }
     }
     ImGui::End();
+    DrawFrameDetails( worker );
 }
 
 } // namespace tracy::tracyx_viewer

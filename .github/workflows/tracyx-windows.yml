@@ -44,7 +44,7 @@ jobs:
       - name: Configure Core
         run: cmake -S tracyx -B build/tracyx-core-ci -G "Visual Studio 18 2026" -A x64 -DTRACYX_BUILD_PROBES=OFF
       - name: Build Core tests
-        run: cmake --build build/tracyx-core-ci --config Debug --target TracyXCoreTests --parallel 2
+        run: cmake --build build/tracyx-core-ci --config Debug --target TracyXCoreTests TracyXLiveFrameBridgeTests --parallel 2
       - name: Run Core tests
         run: ctest --test-dir build/tracyx-core-ci -C Debug --output-on-failure
 

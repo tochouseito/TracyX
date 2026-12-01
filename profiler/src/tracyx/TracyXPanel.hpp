@@ -1,5 +1,6 @@
 #pragma once
 
+#include "CueFrameDetails.hpp"
 #include "tracyx/Session.hpp"
 #include "tracyx/Diagnostics.hpp"
 #include "tracyx/Comparison.hpp"
@@ -15,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace tracy { class Worker; struct FrameData; }
@@ -26,6 +28,11 @@ class Panel
 {
 public:
     ~Panel();
+    void PrepareFrames( const Worker& worker );
+    [[nodiscard]] uint64_t DisplayFrameId( const Worker& worker, const FrameData& frames, int index ) const;
+    [[nodiscard]] bool UsesCueFrameIds( const Worker& worker, const FrameData& frames ) const;
+    [[nodiscard]] int FindFrameIndex( const Worker& worker, const FrameData& frames, uint64_t id ) const;
+    void SelectFrame( const FrameData& frames, int index );
     void Draw( const std::string& traceFile, Worker& worker, const FrameData* frames,
         int64_t viewBegin, int64_t viewEnd, int frameHover,
         const std::function<void( int64_t, int64_t )>& zoom );
@@ -42,12 +49,19 @@ private:
 
     void Load( const std::filesystem::path& directory );
     void Align( Worker& worker, const FrameData* frames );
+    [[nodiscard]] std::vector<std::pair<size_t, const tracyx::Event*>> MatchFrameIntervals( const Worker& worker,
+        const FrameData& frames, const std::vector<const tracyx::Event*>& anchors, size_t maxMatchCount ) const;
     void StartLive( uint32_t pid );
     void PollLive( Worker& worker, const FrameData* frames );
     void RefreshPixLinks();
     void OpenPixCapture( size_t index );
+    void DrawFrameDetails( const Worker& worker );
 
     tracyx::Session m_session;
+    CueFrameDetails m_cueFrames;
+    const FrameData* m_selectedFrames = nullptr;
+    int m_selectedFrame = -1;
+    bool m_focusFrameDetails = false;
     std::vector<AlignedEvent> m_aligned;
     std::vector<uint64_t> m_frameIdByIndex;
     const FrameData* m_lastFrames = nullptr;
@@ -75,6 +89,7 @@ private:
     size_t m_unconvertibleClock = 0;
     size_t m_outsideAnchors = 0;
     bool m_loaded = false;
+    bool m_checkedCueIdsForAlignment = false;
     bool m_autoLoadChecked = false;
     bool m_livePositioned = false;
     bool m_savedPositioned = false;

@@ -5,6 +5,7 @@
 #include "TracyUtility.hpp"
 #include "TracyView.hpp"
 #include "../common/TracyStackFrames.hpp"
+#include "../tracyx/TracyXPanel.hpp"
 
 namespace tracy
 {
@@ -767,6 +768,11 @@ int64_t View::AdjustGpuTime( int64_t time, int64_t begin, int drift )
 
 uint64_t View::GetFrameNumber( const FrameData& fd, int i ) const
 {
+    if( m_tracyxPanel )
+    {
+        const auto cueId = m_tracyxPanel->DisplayFrameId( m_worker, fd, i );
+        if( cueId != 0 ) return cueId;
+    }
     if( fd.name == 0 )
     {
         const auto offset = m_worker.GetFrameOffset();
@@ -783,6 +789,11 @@ uint64_t View::GetFrameNumber( const FrameData& fd, int i ) const
     {
         return i + 1;
     }
+}
+
+void View::SelectTracyXFrame( const FrameData& fd, int i )
+{
+    if( m_tracyxPanel ) m_tracyxPanel->SelectFrame( fd, i );
 }
 
 const char* View::GetFrameText( const FrameData& fd, int i, uint64_t ftime ) const
