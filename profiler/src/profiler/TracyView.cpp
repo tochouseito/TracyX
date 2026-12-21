@@ -123,6 +123,7 @@ View::~View()
 
     if( m_FrameTextureCache.textureId ) FreeTexture( m_FrameTextureCache.textureId, m_cbMainThread );
     if( m_FrameTextureCacheConnection.textureId ) FreeTexture( m_FrameTextureCacheConnection.textureId, m_cbMainThread );
+    if( m_cueSelectedImage.textureId ) FreeTexture( m_cueSelectedImage.textureId, m_cbMainThread );
 
     if( m_playback.texture ) FreeTexture( m_playback.texture, m_cbMainThread );
 }
@@ -1234,7 +1235,8 @@ bool View::DrawImpl()
     ImGui::End();
 
     m_tracyxPanel->Draw( m_filename, m_worker, m_frames, m_vd.zvStart, m_vd.zvEnd, m_frameHover,
-        [this]( int64_t begin, int64_t end ) { ZoomToRange( begin, end ); } );
+        [this]( int64_t begin, int64_t end ) { ZoomToRange( begin, end ); },
+        [this]( const FrameImage& fi ) { DrawFrameImage( m_cueSelectedImage, fi ); } );
 
     m_zoneHighlight = nullptr;
     m_gpuHighlight = nullptr;

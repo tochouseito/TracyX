@@ -1,5 +1,7 @@
 #pragma once
 
+#include "tracyx/CueFrameTrace.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -9,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace tracy { class Worker; struct FrameData; }
+namespace tracy { class Worker; struct FrameData; struct MessageData; }
 
 namespace tracy::tracyx_viewer
 {
@@ -21,12 +23,6 @@ struct CpuFrameSpan
 
 using CpuFrameSpans = std::array<std::optional<CpuFrameSpan>, 4>;
 
-struct GpuPassSample
-{
-    std::string name;
-    double milliseconds;
-};
-
 class CueFrameDetails
 {
 public:
@@ -37,14 +33,13 @@ public:
 
     [[nodiscard]] const CpuFrameSpans* CpuSpans( uint64_t id ) const;
 
-    [[nodiscard]] const std::vector<GpuPassSample>& GpuPasses( const Worker& worker, uint64_t id );
+    [[nodiscard]] const tracyx::CueFrameTrace& Trace( const Worker& worker );
 
 private:
     std::unordered_map<int16_t, size_t> m_zoneSizes;
     std::unordered_map<uint64_t, CpuFrameSpans> m_cpu;
     std::map<int64_t, uint64_t> m_renderFrames;
-    size_t m_messageCount = 0;
-    uint64_t m_gpuFrame = 0;
-    std::vector<GpuPassSample> m_gpuPasses;
+    std::vector<const MessageData*> m_order;
+    tracyx::CueFrameTrace m_trace;
 };
 } // namespace tracy::tracyx_viewer

@@ -757,6 +757,7 @@ private:
 
     FrameImageCache m_FrameTextureCache;
     FrameImageCache m_FrameTextureCacheConnection;
+    FrameImageCache m_cueSelectedImage;
 
     std::vector<std::shared_ptr<Annotation>> m_annotations;
     UserData m_userData;

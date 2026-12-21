@@ -162,4 +162,49 @@ inline Event FromWire( const WireEvent& wire )
     return event;
 }
 
+/// @brief Agent 起動時の QPC を世代として利用。同一 Agent の再接続では Event ID を引き継ぐ
+struct LiveGeneration
+{
+    ProcessIdentity process;
+    uint64_t origin = 0;
+    bool operator==( const LiveGeneration& ) const = default;
+
+    static LiveGeneration Of( const WireBatch& batch )
+    {
+        return { { batch.processId, batch.processStart100ns }, batch.qpcOrigin };
+    }
+};
+
+/// @brief 外部記録の保存量とは独立に、Viewer が保持する末尾区間を管理する
+struct LiveWindow
+{
+    uint64_t lastEvent = 0;
+    uint64_t retired = 0;
+    size_t anchors = 0;
+
+    void Append( std::vector<Event>& events, const WireBatch& batch )
+    {
+        for( uint32_t i = 0; i < batch.count; ++i )
+        {
+            if( batch.events[i].eventId <= lastEvent ) continue;
+            events.push_back( FromWire( batch.events[i] ) );
+            if( events.back().kind == EventKind::FrameAnchor ) ++anchors;
+            lastEvent = events.back().eventId;
+        }
+    }
+
+    // 上限を超えたときだけまとめて返却し、毎回の先頭削除を避ける
+    size_t Trim( std::vector<Event>& events, size_t limit )
+    {
+        if( events.size() <= limit ) return 0;
+        const size_t count = std::max( events.size() - limit, limit / 8 );
+        const auto end = events.begin() + count;
+        anchors -= static_cast<size_t>( std::count_if( events.begin(), end,
+            []( const Event& event ) { return event.kind == EventKind::FrameAnchor; } ) );
+        events.erase( events.begin(), end );
+        retired += count;
+        return count;
+    }
+};
+
 } // namespace tracyx

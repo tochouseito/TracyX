@@ -3,6 +3,7 @@
 #include "tracyx/Session.hpp"
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -18,12 +19,27 @@ struct MetricDistribution
     uint64_t p99Ns = 0;
 };
 
+struct MetricFilter
+{
+    std::optional<uint64_t> before;
+    std::optional<uint64_t> after;
+};
+
+struct ComparisonFilters
+{
+    MetricFilter series;
+    MetricFilter swapChain;
+    MetricFilter queue;
+};
+
 struct MetricComparison
 {
     MetricDistribution before;
     MetricDistribution after;
-    double p95ChangePercent = 0;
-    double p99ChangePercent = 0;
+    std::optional<double> p95ChangePercent;
+    std::optional<double> p99ChangePercent;
+    std::vector<uint64_t> beforeIds;
+    std::vector<uint64_t> afterIds;
 };
 
 struct SessionComparison
@@ -34,6 +50,8 @@ struct SessionComparison
     std::vector<std::string> warnings;
 };
 
-SessionComparison CompareSessions( const Session& before, const Session& after );
+/// @brief 複数系列の混合を防ぎ、候補が一つの軸だけ自動で選択する
+SessionComparison CompareSessions( const Session& before, const Session& after,
+    const ComparisonFilters& filters = {} );
 
 } // namespace tracyx

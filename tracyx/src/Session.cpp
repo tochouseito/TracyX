@@ -296,7 +296,9 @@ bool SaveSession( const std::filesystem::path& directory, const Session& session
         << ",\"dxgk_events\":" << session.manifest.dxgkEvents
         << ",\"d3d12_decode_errors\":" << session.manifest.d3d12DecodeErrors
         << ",\"dxgk_decode_errors\":" << session.manifest.dxgkDecodeErrors
-        << ",\"clock_residual_ns\":" << session.manifest.clockResidualNs
+        << ",\"clock_residual_ns\":" << session.manifest.clockResidualNs.value_or( 0 )
+        << ",\"has_clock_residual\":" << static_cast<int>( session.manifest.clockResidualNs.has_value() )
+        << ",\"viewer_drops\":" << session.manifest.viewerDrops
         << ",\"present_mon_state\":" << session.manifest.presentMonState
         << ",\"present_mon_frames\":" << session.manifest.presentMonFrames
         << ",\"present_mon_dropped\":" << session.manifest.presentMonDropped
@@ -383,12 +385,21 @@ bool LoadSession( const std::filesystem::path& directory, Session& session, std:
         !ReadNumber( line, "lost_events", loaded.manifest.lostEvents ) ||
         !ReadNumber( line, "queue_drops", loaded.manifest.queueDrops ) ||
         !ReadNumber( line, "event_count", expectedEvents ) ||
-        !ReadNumber( line, "clock_residual_ns", loaded.manifest.clockResidualNs ) ||
         !ReadString( line, "tracy_file", loaded.manifest.tracyFile ) )
     {
         error = "Invalid or unsupported manifest";
         return false;
     }
+    uint64_t residual = 0, hasResidual = 0;
+    if( !ReadNumber( line, "clock_residual_ns", residual ) ||
+        ( Field( line, "has_clock_residual" ) &&
+            ( !ReadNumber( line, "has_clock_residual", hasResidual ) || hasResidual > 1 ) ) ||
+        ( Field( line, "viewer_drops" ) && !ReadNumber( line, "viewer_drops", loaded.manifest.viewerDrops ) ) )
+    {
+        error = "Invalid clock quality metadata";
+        return false;
+    }
+    if( hasResidual || residual != 0 ) loaded.manifest.clockResidualNs = residual;
     loaded.manifest.process.processId = static_cast<uint32_t>( processId );
     loaded.manifest.eventsFile = "events.jsonl";
     if( Field( line, "events_file" ) && !ReadString( line, "events_file", loaded.manifest.eventsFile ) )

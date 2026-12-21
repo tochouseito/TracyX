@@ -1,3 +1,25 @@
+# ローカル限定のヘッダが残った場合に、別の作業コピーへ配布する前に知らせる
+function(check_shared_source root relative)
+    if(NOT EXISTS "${root}/${relative}")
+        message(FATAL_ERROR "Missing ${relative}. Include this source when sharing TracyX.")
+    endif()
+    if(EXISTS "${root}/.git")
+        find_package(Git QUIET)
+        if(Git_FOUND)
+            execute_process(
+                COMMAND "${GIT_EXECUTABLE}" ls-files --error-unmatch -- "${relative}"
+                WORKING_DIRECTORY "${root}"
+                OUTPUT_QUIET ERROR_QUIET
+                RESULT_VARIABLE tracked)
+            if(tracked EQUAL 1)
+                message(WARNING "${relative} is not tracked by Git. Include this file when sharing TracyX.")
+            elseif(NOT tracked EQUAL 0)
+                message(WARNING "Could not verify ${relative} in the Git index.")
+            endif()
+        endif()
+    endif()
+endfunction()
+
 function(add_git_ref target)
     if(NOT DEFINED GIT_REV)
         set(GIT_REV "HEAD")

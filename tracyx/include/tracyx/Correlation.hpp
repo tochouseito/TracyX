@@ -2,6 +2,8 @@
 
 #include "tracyx/Event.hpp"
 
+#include <set>
+#include <tuple>
 #include <vector>
 
 namespace tracyx
@@ -24,6 +26,8 @@ public:
 
 private:
     std::vector<FrameSpan> m_frames;
+    std::set<std::tuple<uint32_t, uint64_t, uint64_t, uint64_t>> m_keys;
+    bool m_ordered = true;
 };
 
 } // namespace tracyx

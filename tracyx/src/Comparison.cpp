@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <numeric>
 #include <tuple>
 #include <vector>
@@ -11,11 +12,13 @@ namespace tracyx
 namespace
 {
 
+using Groups = std::map<uint64_t, std::vector<uint64_t>>;
+
 struct Samples
 {
-    std::vector<uint64_t> frame;
-    std::vector<uint64_t> present;
-    std::vector<uint64_t> gpuWork;
+    Groups frame;
+    Groups present;
+    Groups gpuWork;
 };
 
 Samples Collect( const Session& session )
@@ -29,11 +32,11 @@ Samples Collect( const Session& session )
             anchors.emplace_back( event.frameLinks.front().seriesId, event.frameLinks.front().frameId, *event.normalizedNs );
         else if( event.source == Source::PresentMon && event.kind == EventKind::Present &&
             event.displayStatus == DisplayStatus::Displayed && event.displayIntervalNs )
-            samples.present.push_back( *event.displayIntervalNs );
+            samples.present[event.swapChainId].push_back( *event.displayIntervalNs );
         else if( event.kind == EventKind::GpuWork && event.commandListId != 0 &&
             event.normalizedNs && event.normalizedEndNs &&
             *event.normalizedEndNs >= *event.normalizedNs )
-            samples.gpuWork.push_back( *event.normalizedEndNs - *event.normalizedNs );
+            samples.gpuWork[event.queueId].push_back( *event.normalizedEndNs - *event.normalizedNs );
     }
     std::sort( anchors.begin(), anchors.end() );
     for( size_t index = 1; index < anchors.size(); ++index )
@@ -41,7 +44,7 @@ Samples Collect( const Session& session )
         const auto [series, frame, time] = anchors[index];
         const auto [previousSeries, previousFrame, previousTime] = anchors[index - 1];
         if( series == previousSeries && frame == previousFrame + 1 && time > previousTime )
-            samples.frame.push_back( time - previousTime );
+            samples.frame[series].push_back( time - previousTime );
     }
     return samples;
 }
@@ -63,34 +66,56 @@ MetricDistribution Distribution( std::vector<uint64_t> values )
     return result;
 }
 
-MetricComparison Metric( std::vector<uint64_t> before, std::vector<uint64_t> after )
+MetricDistribution Selected( Groups& groups, std::optional<uint64_t> selected,
+    std::vector<uint64_t>& ids, const std::string& label, std::vector<std::string>& warnings )
+{
+    for( const auto& group : groups ) ids.push_back( group.first );
+    if( !selected && ids.size() == 1 ) selected = ids.front();
+    if( selected )
+    {
+        const auto entry = groups.find( *selected );
+        if( entry != groups.end() ) return Distribution( std::move( entry->second ) );
+        warnings.push_back( label + " selection is unavailable" );
+    }
+    else if( !ids.empty() ) warnings.push_back( "Select " + label + " before comparing" );
+    return {};
+}
+
+MetricComparison Metric( Groups& before, Groups& after, const MetricFilter& filter,
+    const std::string& label, std::vector<std::string>& warnings )
 {
     MetricComparison result;
-    result.before = Distribution( std::move( before ) );
-    result.after = Distribution( std::move( after ) );
-    if( result.before.p95Ns != 0 )
-        result.p95ChangePercent = 100.0 * ( static_cast<double>( result.after.p95Ns ) / result.before.p95Ns - 1.0 );
-    if( result.before.p99Ns != 0 )
-        result.p99ChangePercent = 100.0 * ( static_cast<double>( result.after.p99Ns ) / result.before.p99Ns - 1.0 );
+    result.before = Selected( before, filter.before, result.beforeIds, "baseline " + label, warnings );
+    result.after = Selected( after, filter.after, result.afterIds, "current " + label, warnings );
+    // 欠測は実測値 0 ns と異なる。分母が 0 のときも比率を算出しない
+    if( result.before.count && result.after.count )
+    {
+        if( result.before.p95Ns != 0 )
+            result.p95ChangePercent = 100.0 * ( static_cast<double>( result.after.p95Ns ) / result.before.p95Ns - 1.0 );
+        if( result.before.p99Ns != 0 )
+            result.p99ChangePercent = 100.0 * ( static_cast<double>( result.after.p99Ns ) / result.before.p99Ns - 1.0 );
+        if( !result.p95ChangePercent || !result.p99ChangePercent )
+            warnings.push_back( label + " has a zero baseline percentile" );
+    }
     return result;
 }
 
 bool HasLoss( const SessionManifest& manifest )
 {
-    return manifest.lostEvents || manifest.queueDrops || manifest.bridgeMissing || manifest.d3d12DecodeErrors ||
+    return manifest.lostEvents || manifest.viewerDrops || manifest.queueDrops || manifest.bridgeMissing || manifest.d3d12DecodeErrors ||
         manifest.dxgkDecodeErrors;
 }
 
 } // namespace
 
-SessionComparison CompareSessions( const Session& before, const Session& after )
+SessionComparison CompareSessions( const Session& before, const Session& after, const ComparisonFilters& filters )
 {
     SessionComparison result;
-    const auto baseline = Collect( before );
-    const auto current = Collect( after );
-    result.frame = Metric( baseline.frame, current.frame );
-    result.present = Metric( baseline.present, current.present );
-    result.gpuWork = Metric( baseline.gpuWork, current.gpuWork );
+    auto baseline = Collect( before );
+    auto current = Collect( after );
+    result.frame = Metric( baseline.frame, current.frame, filters.series, "frame series", result.warnings );
+    result.present = Metric( baseline.present, current.present, filters.swapChain, "swap chain", result.warnings );
+    result.gpuWork = Metric( baseline.gpuWork, current.gpuWork, filters.queue, "GPU queue", result.warnings );
 
     const auto conditions = [&]( const char* name, const std::string& a, const std::string& b, bool mayDiffer ) {
         if( a.empty() || b.empty() ) result.warnings.emplace_back( std::string( name ) + " metadata missing" );
@@ -106,6 +131,8 @@ SessionComparison CompareSessions( const Session& before, const Session& after )
         result.warnings.emplace_back( "One or both sessions have dropped or undecoded events" );
     if( before.manifest.presentMonDropped || after.manifest.presentMonDropped )
         result.warnings.emplace_back( "One or both sessions include dropped presents" );
+    if( !before.manifest.clockResidualNs || !after.manifest.clockResidualNs )
+        result.warnings.emplace_back( "Clock residual not measured in one or both sessions" );
     if( before.manifest.clockResidualNs > 1'000'000 || after.manifest.clockResidualNs > 1'000'000 )
         result.warnings.emplace_back( "Clock residual exceeds 1 ms" );
     if( result.frame.before.count < 30 || result.frame.after.count < 30 )

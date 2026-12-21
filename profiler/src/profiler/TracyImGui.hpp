@@ -32,6 +32,7 @@ bool WasActive();
 
 void DrawZigZag( ImDrawList* draw, const ImVec2& wpos, double start, double end, double h, uint32_t color );
 void DrawStripedRect( ImDrawList* draw, const ImVec2& wpos, double x0, double y0, double x1, double y1, double sw, uint32_t color, bool fix_stripes_in_screen_space, bool inverted );
+void DrawHistogramLogTicks( ImDrawList* draw, int64_t tmin, int64_t tmax, ImVec2 dpos, ImVec2 wpos, float w, float ty, float yoff );
 void DrawHistogramMinMaxLabel( ImDrawList* draw, int64_t tmin, int64_t tmax, ImVec2 wpos, float w, float ty );
 void PrintSource( const std::vector<Tokenizer::Line>& lines );
 bool PrintTextWrapped( const char* text, const char* end, bool strikethrough, bool underline );

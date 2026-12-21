@@ -71,34 +71,33 @@ const CpuFrameSpans* CueFrameDetails::CpuSpans( uint64_t id ) const
     return it != m_cpu.end() ? &it->second : nullptr;
 }
 
-const std::vector<GpuPassSample>& CueFrameDetails::GpuPasses( const Worker& worker, uint64_t id )
+/// @brief ライブ受信時の時刻順の途中挿入に対応し、既存 Message を二重登録しない
+const tracyx::CueFrameTrace& CueFrameDetails::Trace( const Worker& worker )
 {
     const auto& messages = worker.GetMessages();
-    if( m_gpuFrame == id && m_messageCount == messages.size() ) return m_gpuPasses;
-    m_gpuFrame = id;
-    m_messageCount = messages.size();
-    m_gpuPasses.clear();
-
-    const auto* cpu = CpuSpans( id );
-    if( !cpu || !( *cpu )[2] ) return m_gpuPasses;
-    const auto first = std::lower_bound( messages.begin(), messages.end(), ( *cpu )[2]->begin,
-        []( const auto& message, int64_t time ) { return message->time < time; } );
-    // GPU 計測結果はフェンス回収後に届くため、Message が持つ Frame ID で取り出す
-    const auto match = " frame " + std::to_string( id ) + " ";
-    for( auto i = first; i != messages.end(); ++i )
+    if( messages.size() == m_order.size() ) return m_trace;
+    if( messages.size() < m_order.size() )
     {
-        const std::string_view message = worker.GetString( (*i)->ref );
-        if( !message.starts_with( "GPU " ) || !message.ends_with( " ms" ) ) continue;
-        const auto frame = message.rfind( " frame " );
-        if( frame == std::string_view::npos || frame <= 4 || !message.substr( frame ).starts_with( match ) ) continue;
-        const auto start = message.data() + frame + match.size();
-        const auto end = message.data() + message.size() - 3;
-        if( start >= end ) continue;
-        double duration = 0;
-        const auto result = std::from_chars( start, end, duration );
-        if( result.ec == std::errc{} && result.ptr == end && std::isfinite( duration ) && duration >= 0 )
-            m_gpuPasses.push_back( { std::string( message.substr( 4, frame - 4 ) ), duration } );
+        m_order.clear();
+        m_trace = {};
     }
-    return m_gpuPasses;
+    // Worker の既存 Message は追加で後ろへ移るだけなので、等しい接頭部を二分探索できる
+    size_t begin = 0;
+    size_t end = m_order.size();
+    while( begin < end )
+    {
+        const auto mid = begin + ( end - begin ) / 2;
+        if( m_order[mid] == messages[mid].get() ) begin = mid + 1;
+        else end = mid;
+    }
+    size_t previous = begin;
+    for( size_t i = begin; i < messages.size(); ++i )
+    {
+        if( previous < m_order.size() && m_order[previous] == messages[i].get() ) ++previous;
+        else m_trace.Add( worker.GetString( messages[i]->ref ) );
+    }
+    m_order.resize( messages.size() );
+    for( size_t i = begin; i < messages.size(); ++i ) m_order[i] = messages[i].get();
+    return m_trace;
 }
 } // namespace tracy::tracyx_viewer

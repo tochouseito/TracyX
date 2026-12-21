@@ -5,7 +5,10 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     enable_testing()
 endif()
 
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/GitRef.cmake")
+check_shared_source("${CMAKE_CURRENT_LIST_DIR}/.." "tracyx/include/tracyx/CueFrameTrace.hpp")
 add_library(TracyXCore
+    include/tracyx/CueFrameTrace.hpp
     src/Comparison.cpp
     src/Clock.cpp
     src/Correlation.cpp

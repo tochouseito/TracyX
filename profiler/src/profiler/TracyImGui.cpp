@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <string.h>
 
@@ -103,6 +104,57 @@ void DrawStripedRect( ImDrawList* draw, const ImVec2& wpos, double x0, double y0
     }
 
     ImGui::PopClipRect();
+}
+
+/// @brief 3 画面の対数目盛りを揃え、0 件・同値・表示幅なしではラベルだけを残す
+void DrawHistogramLogTicks( ImDrawList* draw, int64_t tmin, int64_t tmax, ImVec2 dpos, ImVec2 wpos, float w, float ty, float yoff )
+{
+    if( tmin <= 0 || tmax <= tmin || !( w > 0 ) ) return;
+    const auto ty05 = round( ty * 0.5f );
+    const auto ty025 = round( ty * 0.25f );
+    const auto ltmin = log10( tmin );
+    const auto ltmax = log10( tmax );
+    const auto start = int( floor( ltmin ) );
+    const auto end = std::min( 18, int( ceil( ltmax ) ) );
+
+    const auto range = ltmax - ltmin;
+    if( !( range > 0 ) ) return;
+    const auto step = w / range;
+    auto offset = start - ltmin;
+    int tw = 0;
+    int tx = 0;
+
+    auto tt = int64_t( pow( 10, start ) );
+
+    static const double logticks[] = { log10( 2 ), log10( 3 ), log10( 4 ), log10( 5 ), log10( 6 ), log10( 7 ), log10( 8 ), log10( 9 ) };
+
+    for( int i=start; i<=end; i++ )
+    {
+        const auto x = ( i - start + offset ) * step;
+
+        if( x >= 0 && x <= w )
+        {
+            DrawLine( draw, dpos + ImVec2( x, yoff ), dpos + ImVec2( x, yoff + ty05 ), 0x66FFFFFF );
+            if( tw == 0 || x > tx + tw + ty * 1.1 )
+            {
+                tx = x;
+                auto txt = TimeToString( tt );
+                draw->AddText( wpos + ImVec2( x, yoff + ty05 ), 0x66FFFFFF, txt );
+                tw = ImGui::CalcTextSize( txt ).x;
+            }
+        }
+
+        for( int j=0; j<8; j++ )
+        {
+            const auto xoff = x + logticks[j] * step;
+            if( xoff >= 0 && xoff <= w )
+            {
+                DrawLine( draw, dpos + ImVec2( xoff, yoff ), dpos + ImVec2( xoff, yoff + ty025 ), 0x66FFFFFF );
+            }
+        }
+
+        if( i < end ) tt *= 10;
+    }
 }
 
 void DrawHistogramMinMaxLabel( ImDrawList* draw, int64_t tmin, int64_t tmax, ImVec2 wpos, float w, float ty )

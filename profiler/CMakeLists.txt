@@ -363,7 +363,9 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
     nlohmann_json::nlohmann_json
     md4c
 )
+check_shared_source("${CMAKE_CURRENT_LIST_DIR}/.." "tracyx/include/tracyx/CueFrameTrace.hpp")
 target_sources(${PROJECT_NAME} PRIVATE
+    ${CMAKE_CURRENT_LIST_DIR}/../tracyx/include/tracyx/CueFrameTrace.hpp
     ${CMAKE_CURRENT_LIST_DIR}/src/tracyx/CueFrameDetails.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/tracyx/TracyXPanel.cpp
     ${CMAKE_CURRENT_LIST_DIR}/../tracyx/src/Comparison.cpp
@@ -377,16 +379,8 @@ if(WIN32)
     target_link_libraries(${PROJECT_NAME} PRIVATE shell32)
 endif()
 if(MSVC)
-    set_source_files_properties(
-        ${CMAKE_CURRENT_LIST_DIR}/src/tracyx/CueFrameDetails.cpp
-        ${CMAKE_CURRENT_LIST_DIR}/src/tracyx/TracyXPanel.cpp
-        ${CMAKE_CURRENT_LIST_DIR}/../tracyx/src/Comparison.cpp
-        ${CMAKE_CURRENT_LIST_DIR}/../tracyx/src/Clock.cpp
-        ${CMAKE_CURRENT_LIST_DIR}/../tracyx/src/Correlation.cpp
-        ${CMAKE_CURRENT_LIST_DIR}/../tracyx/src/Diagnostics.cpp
-        ${CMAKE_CURRENT_LIST_DIR}/../tracyx/src/Session.cpp
-        PROPERTIES COMPILE_OPTIONS /utf-8
-    )
+    # 連携 Header は TracyView の各翻訳単位からも参照される
+    target_compile_options(${PROJECT_NAME} PRIVATE /utf-8)
 endif()
 target_include_directories(${PROJECT_NAME} PRIVATE
     ${tidy_SOURCE_DIR}/include

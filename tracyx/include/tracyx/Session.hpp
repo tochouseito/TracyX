@@ -3,6 +3,7 @@
 #include "tracyx/Event.hpp"
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,9 @@ struct SessionManifest
     uint64_t dxgkEvents = 0;
     uint64_t d3d12DecodeErrors = 0;
     uint64_t dxgkDecodeErrors = 0;
-    uint64_t clockResidualNs = 0;
+    // 旧記録の初期値 0 と、誤差を測定して 0 ns だった場合を区別する
+    std::optional<uint64_t> clockResidualNs;
+    uint64_t viewerDrops = 0;
     uint32_t presentMonState = 0;
     uint64_t presentMonFrames = 0;
     uint64_t presentMonDropped = 0;

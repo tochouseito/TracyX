@@ -9,11 +9,15 @@
 #include "imgui.h"
 
 #include <algorithm>
+#include <array>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <optional>
+#include <set>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -89,11 +93,67 @@ const char* ClockName( tracyx::ClockDomain clock )
 
 Panel::~Panel()
 {
+    StopLive();
+}
+
+void Panel::StopLive()
+{
     m_liveRunning.store( false );
 #ifdef _WIN32
     if( m_liveThread.joinable() ) CancelSynchronousIo( m_liveThread.native_handle() );
 #endif
     if( m_liveThread.joinable() ) m_liveThread.join();
+    m_livePid = 0;
+    m_liveDisconnected = false;
+    m_liveQueue.clear();
+    m_receivingGeneration = {};
+    m_liveError.clear();
+    m_viewerDrops = 0;
+}
+
+/// @brief Session の世代変更や履歴の削除後は、旧配列の添字を一切参照しない
+void Panel::ResetAlignment()
+{
+    m_lastFrames = nullptr;
+    m_alignmentAnchors.clear();
+    m_aligned.clear();
+    m_prefixEnd.clear();
+    m_frameIdByIndex.clear();
+    m_seriesIds.clear();
+    m_seriesScanned = 0;
+    m_selected = m_hovered = 0;
+    m_lastAlignedId = 0;
+    m_lastHoverFrameId = 0;
+    m_anchorCount = m_unaligned = m_processMismatch = m_unconvertibleClock = m_outsideAnchors = 0;
+    m_diagnosticReport = {};
+    m_checkedCueIdsForAlignment = false;
+    m_session.manifest.clockResidualNs = m_savedResidual;
+    m_lastAlignment = {};
+}
+
+void Panel::ResetSession()
+{
+    m_window = {};
+    m_liveGeneration = {};
+    m_liveBacklog = 0;
+    m_session = {};
+    m_loaded = false;
+    m_sessionDirectory.clear();
+    m_pixCaptures.clear();
+    m_pixLinks.clear();
+    m_pixPath.fill( 0 );
+    m_comparison = {};
+    m_filters = {};
+    m_comparisonError.clear();
+    m_hasComparison = false;
+    m_lanePage = 0;
+    m_selectedFrames = nullptr;
+    m_selectedFrame = -1;
+    m_focusFrameDetails = false;
+    m_baselineFrame = 0;
+    m_seriesId = 0;
+    m_savedResidual.reset();
+    ResetAlignment();
 }
 
 void Panel::StartLive( uint32_t pid )
@@ -146,6 +206,13 @@ void Panel::StartLive( uint32_t pid )
                 m_liveDisconnected.store( false );
                 std::lock_guard lock( m_liveMutex );
                 m_liveError.clear();
+                const auto generation = tracyx::LiveGeneration::Of( batch );
+                if( m_receivingGeneration != generation )
+                {
+                    m_receivingGeneration = generation;
+                    m_liveQueue.clear();
+                    m_viewerDrops = 0;
+                }
                 if( m_liveQueue.size() >= 64 ) { m_viewerDrops += batch.count; continue; }
                 m_liveQueue.push_back( std::move( batch ) );
             }
@@ -162,21 +229,27 @@ void Panel::PollLive( Worker& worker, const FrameData* frames )
 {
     std::deque<tracyx::WireBatch> pending;
     std::string liveError;
+    uint64_t drops;
     {
         std::lock_guard lock( m_liveMutex );
         pending.swap( m_liveQueue );
         liveError = m_liveError;
+        drops = m_viewerDrops;
     }
     for( const auto& batch : pending )
     {
-        const tracyx::ProcessIdentity process{ batch.processId, batch.processStart100ns };
-        if( m_session.manifest.process.processId != 0 && m_session.manifest.process != process )
+        const auto generation = tracyx::LiveGeneration::Of( batch );
+        if( m_liveGeneration != generation )
         {
-            m_session = {};
-            m_liveLastEventId = 0;
-            m_liveLastAnchorCount = 0;
+            if( m_loaded && m_liveGeneration.process != generation.process )
+            {
+                m_cueFrames = {};
+                m_cueFrames.Update( worker );
+            }
+            ResetSession();
+            m_liveGeneration = generation;
         }
-        m_session.manifest.process = process;
+        m_session.manifest.process = generation.process;
         m_session.manifest.qpcFrequency = batch.qpcFrequency;
         m_session.manifest.qpcOrigin = batch.qpcOrigin;
         m_session.manifest.lostEvents = batch.lostEvents;
@@ -192,21 +265,23 @@ void Panel::PollLive( Worker& worker, const FrameData* frames )
         m_session.manifest.presentMonError = batch.presentMonError;
         m_liveBacklog = batch.backlog;
         m_loaded = true;
-        for( uint32_t i = 0; i < batch.count; ++i )
-        {
-            if( batch.events[i].eventId <= m_liveLastEventId ) continue;
-            const auto event = tracyx::FromWire( batch.events[i] );
-            if( event.kind == tracyx::EventKind::FrameAnchor ) ++m_liveLastAnchorCount;
-            m_session.events.push_back( event );
-            m_liveLastEventId = event.eventId;
-        }
+        m_window.Append( m_session.events, batch );
+    }
+    m_session.manifest.viewerDrops = drops;
+    const size_t removed = m_window.Trim( m_session.events, static_cast<size_t>( m_historyLimit ) );
+    if( removed )
+    {
+        const auto selected = m_selected;
+        ResetAlignment();
+        if( selected > removed ) m_selected = selected - removed;
+        m_hasComparison = false;
     }
     const auto now = std::chrono::steady_clock::now();
-    if( frames && m_liveLastAnchorCount >= 2 && m_session.events.size() != m_lastAlignedCount &&
+    if( frames && m_window.anchors >= 2 && ( m_window.lastEvent != m_lastAlignedId || m_anchorCount < 2 ) &&
         now - m_lastAlignment >= std::chrono::milliseconds( 500 ) )
     {
         Align( worker, frames );
-        m_lastAlignedCount = m_session.events.size();
+        m_lastAlignedId = m_window.lastEvent;
         m_lastAlignment = now;
     }
     else if( !pending.empty() && m_anchorCount < 2 ) m_status = "Live Agent connected; waiting for FrameMark anchors";
@@ -217,6 +292,12 @@ void Panel::PollLive( Worker& worker, const FrameData* frames )
 
 void Panel::Load( const std::filesystem::path& directory )
 {
+    ResetSession();
+    if( directory.empty() )
+    {
+        m_status = "Select a saved session directory before loading.";
+        return;
+    }
     tracyx::Session loaded;
     std::string error;
     if( !tracyx::LoadSession( directory, loaded, error ) )
@@ -232,6 +313,7 @@ void Panel::Load( const std::filesystem::path& directory )
         m_loaded = false;
         return;
     }
+    m_savedResidual = loaded.manifest.clockResidualNs;
     m_session = std::move( loaded );
     m_sessionDirectory = directory;
     m_pixCaptures.clear();
@@ -290,6 +372,16 @@ void Panel::OpenPixCapture( size_t index )
 
 void Panel::Align( Worker& worker, const FrameData* frames )
 {
+    m_session.manifest.clockResidualNs = m_savedResidual;
+    m_prefixEnd.clear();
+    std::vector<AlignedEvent> previous;
+    std::vector<AlignedAnchor> previousAnchors;
+    if( m_livePid && m_lastFrames == frames && !m_alignmentAnchors.empty() )
+    {
+        previous.swap( m_aligned );
+        previousAnchors.swap( m_alignmentAnchors );
+    }
+    m_alignmentAnchors.clear();
     m_lastFrames = frames;
     m_checkedCueIdsForAlignment = frames && UsesCueFrameIds( worker, *frames );
     m_aligned.clear();
@@ -328,15 +420,18 @@ void Panel::Align( Worker& worker, const FrameData* frames )
     std::vector<std::pair<size_t, const tracyx::Event*>> matches;
     if( m_checkedCueIdsForAlignment )
     {
-        for( size_t index = 0; index < frameCount; ++index )
+        // 表示履歴から退役した旧 Frame は検索対象にも含めない
+        for( const auto* anchor : anchors )
         {
-            const auto id = m_cueFrames.FrameId( worker, *frames, static_cast<int>( index ) );
-            if( id == 0 ) continue;
-            const auto anchor = std::lower_bound( anchors.begin(), anchors.end(), id,
-                []( const tracyx::Event* event, uint64_t id ) { return event->frameLinks.front().frameId < id; } );
-            if( anchor != anchors.end() && ( *anchor )->frameLinks.front().frameId == id )
-                matches.emplace_back( index, *anchor );
+            const int index = FindFrameIndex( worker, *frames, anchor->frameLinks.front().frameId );
+            if( index >= 0 ) matches.emplace_back( static_cast<size_t>( index ), anchor );
         }
+    }
+    if( matches.size() < 2 && m_checkedCueIdsForAlignment )
+    {
+        // 明示 ID があるときは再接続前の同じ間隔の Frame に誤って結び付けない
+        m_status = "Waiting for matching CueEngine frame IDs";
+        return;
     }
     if( matches.size() < 2 )
     {
@@ -348,16 +443,18 @@ void Panel::Align( Worker& worker, const FrameData* frames )
         }
     }
 
-    m_frameIdByIndex.resize( frameCount );
+    m_frameIdByIndex.reserve( matches.size() );
     tracyx::FrameCorrelator correlator;
     for( const auto& [index, anchor] : matches )
     {
         const auto begin = worker.GetFrameBegin( *frames, index );
-        if( begin < 0 || !fit.AddAnchor( { anchor->rawTimestamp, *anchor->rawEndTimestamp, static_cast<uint64_t>( begin ) } ) ) continue;
+        if( begin < 0 || ( !m_alignmentAnchors.empty() && begin <= m_alignmentAnchors.back().begin ) ||
+            !fit.AddAnchor( { anchor->rawTimestamp, *anchor->rawEndTimestamp, static_cast<uint64_t>( begin ) } ) ) continue;
         ++m_anchorCount;
         const auto id = anchor->frameLinks.front().frameId;
         m_frameIdByIndex[index] = id;
         const auto end = worker.GetFrameEnd( *frames, index );
+        if( m_livePid ) m_alignmentAnchors.push_back( { anchor->eventId, m_seriesId, begin, end } );
         if( end >= begin ) correlator.AddFrame( { id, m_session.manifest.process,
             static_cast<uint64_t>( begin ), static_cast<uint64_t>( end ), m_seriesId } );
     }
@@ -366,10 +463,30 @@ void Panel::Align( Worker& worker, const FrameData* frames )
         m_status = "At least two matching FrameMark anchors are required";
         return;
     }
-    m_residual = fit.MaxResidualNs();
+    m_session.manifest.clockResidualNs = fit.MaxResidualNs();
 
+    // 既存の局所補間区間が変わらない場合だけ、確定区間の整列結果を再利用する
+    // 最新の区間は次の Anchor で補間や重なりが変わるため毎回評価する
+    std::vector<bool> reused;
+    if( previousAnchors.size() >= 2 && previousAnchors.size() <= m_alignmentAnchors.size() &&
+        std::equal( previousAnchors.begin(), previousAnchors.end(), m_alignmentAnchors.begin() ) )
+    {
+        const auto lastBegin = previousAnchors.back().begin;
+        reused.resize( m_session.events.size() );
+        m_aligned.reserve( previous.size() );
+        for( auto& item : previous )
+        {
+            if( item.end < lastBegin && item.uncertainty < static_cast<uint64_t>( lastBegin - item.end ) )
+            {
+                reused[item.index] = true;
+                m_aligned.push_back( std::move( item ) );
+            }
+        }
+    }
+    const size_t retained = m_aligned.size();
     for( size_t index = 0; index < m_session.events.size(); ++index )
     {
+        if( !reused.empty() && reused[index] ) continue;
         const auto& event = m_session.events[index];
         if( event.kind == tracyx::EventKind::FrameAnchor ) continue;
         if( event.process != m_session.manifest.process ) { ++m_unaligned; ++m_processMismatch; continue; }
@@ -388,11 +505,18 @@ void Panel::Align( Worker& worker, const FrameData* frames )
         tracyx::Event mapped = event;
         mapped.normalizedNs = begin->nanoseconds;
         mapped.normalizedEndNs = end->nanoseconds;
-        mapped.uncertaintyNs += std::max( begin->uncertaintyNs, end->uncertaintyNs );
+        const uint64_t clockUncertainty = std::max( begin->uncertaintyNs, end->uncertaintyNs );
+        mapped.uncertaintyNs += std::min( UINT64_MAX - mapped.uncertaintyNs, clockUncertainty );
         m_aligned.push_back( { index, static_cast<int64_t>( begin->nanoseconds ),
             static_cast<int64_t>( end->nanoseconds ), mapped.uncertaintyNs, correlator.FindLinks( mapped ) } );
     }
-    std::sort( m_aligned.begin(), m_aligned.end(), []( const auto& a, const auto& b ) { return a.begin < b.begin; } );
+    const auto earlier = []( const auto& a, const auto& b ) { return a.begin < b.begin; };
+    std::sort( m_aligned.begin() + retained, m_aligned.end(), earlier );
+    if( retained ) std::inplace_merge( m_aligned.begin(), m_aligned.begin() + retained, m_aligned.end(), earlier );
+    // 表示区間の手前から続く長い Event も含め、開始候補を二分探索できるようにする
+    m_prefixEnd.reserve( m_aligned.size() );
+    for( const auto& item : m_aligned )
+        m_prefixEnd.push_back( m_prefixEnd.empty() ? item.end : std::max( item.end, m_prefixEnd.back() ) );
     m_status = "Tracy and ETW timestamps aligned";
 }
 
@@ -494,19 +618,300 @@ void Panel::SelectFrame( const FrameData& frames, int index )
     m_focusFrameDetails = true;
 }
 
-void Panel::DrawFrameDetails( const Worker& worker )
+namespace
+{
+constexpr double MiB = 1024.0 * 1024.0;
+
+/// @brief 基準 Frame の値がある項目だけ、現在値の右側へ差分を表示する
+void Delta( double delta, const char* units )
+{
+    ImGui::SameLine();
+    const auto color = delta > 0 ? ImVec4{ 1, 0.65f, 0.42f, 1 } : ImVec4{ 0.45f, 0.85f, 0.71f, 1 };
+    ImGui::TextColored( color, "(%+.3f %s)", delta, units );
+}
+
+/// @brief 全プロセスの常駐量と計測対象の Allocator、および転送先の異なる操作を分けて表示する
+void DrawMemory( const tracyx::CueFrameTrace& trace, uint64_t frame, uint64_t reference )
+{
+    const auto& series = trace.Memory();
+    const auto now = series.find( frame );
+    if( now == series.end() || !ImGui::TreeNode( "CPU memory and transfer history" ) ) return;
+    const auto prior = series.find( reference );
+    ImGui::TextDisabled( "Up to 120 submitted frames. Amounts in MiB." );
+    using Sample = tracyx::CueMemorySample;
+    const auto row = [&]( const char* title, uint64_t Sample::*member )
+    {
+        const bool workingSet = member == &Sample::workingSet;
+        if( workingSet && !now->second.sampleFrame ) return;
+        ImGui::Text( "%s   %.3f MiB", title, ( now->second.*member ) / MiB );
+        if( prior != series.end() && ( !workingSet || prior->second.sampleFrame ) )
+            Delta( ( double( now->second.*member ) - ( prior->second.*member ) ) / MiB, "MiB" );
+        std::array<float, 120> values{};
+        size_t first = values.size();
+        auto it = std::next( now );
+        while( first && it != series.begin() )
+        {
+            --it;
+            if( workingSet && !it->second.sampleFrame ) break;
+            values[--first] = float( ( it->second.*member ) / MiB );
+        }
+        if( first + 1 < values.size() )
+        {
+            ImGui::PushID( title );
+            ImGui::PlotLines( "##bytes", values.data() + first, int( values.size() - first ), 0, nullptr, 0,
+                FLT_MAX, { ImGui::GetContentRegionAvail().x, 35 } );
+            ImGui::PopID();
+        }
+    };
+    if( now->second.sampleFrame )
+        ImGui::TextDisabled( "Process working set sampled on #%llu", (unsigned long long)now->second.sampleFrame );
+    row( "Process working set", &Sample::workingSet );
+    row( "MemoryAllocator held", &Sample::held );
+    row( "MemoryAllocator allocated", &Sample::allocated );
+    row( "MemoryAllocator released", &Sample::released );
+    row( "CPU writes to Upload", &Sample::upload );
+    row( "GPU Copy recorded", &Sample::copy );
+    ImGui::TreePop();
+}
+
+/// @brief 候補数はカリング方式ごとに意味が異なるため、ビュー名とモードを必ず併記する
+void DrawSceneMetrics( const tracyx::CueFrameSample& frame, const tracyx::CueFrameSample& prev )
+{
+    if( frame.views.empty() && frame.work.empty() && frame.triangles.empty() ) return;
+    ImGui::SeparatorText( "Draw statistics" );
+    for( const auto& [view, draw] : frame.views )
+    {
+        ImGui::Text( "%.*s / %.*s  %llu -> %llu candidates", int( view.size() ), view.data(), int( draw.mode.size() ),
+            draw.mode.data(), (unsigned long long)draw.before, (unsigned long long)draw.after );
+        if( auto old = prev.views.find( view ); old != prev.views.end() && old->second.mode == draw.mode )
+            Delta( double( draw.after ) - old->second.after, "candidates" );
+    }
+    for( const auto& [view, count] : frame.triangles )
+    {
+        ImGui::Text( "%.*s  %llu triangles", int( view.size() ), view.data(), (unsigned long long)count );
+        if( auto old = prev.triangles.find( view ); old != prev.triangles.end() )
+            Delta( double( count ) - old->second, "triangles" );
+    }
+    for( const auto& work : frame.work )
+    {
+        ImGui::Text( "Prepare %.3f ms    Indirect %.*s %.3f ms    Upload %.2f KiB",
+            work.prepareUs / 1000.0, int( work.indirect.size() ), work.indirect.data(),
+            work.indirectUs / 1000.0, work.uploadBytes / 1024.0 );
+        if( frame.work.size() == 1 && prev.work.size() == 1 )
+            Delta( ( double( work.uploadBytes ) - prev.work[0].uploadBytes ) / 1024.0, "KiB" );
+    }
+}
+
+/// @brief 半開区間の描画幅に変換する際に最後の Pass を含め、同じ色で Alias Slot を追えるようにする
+void DrawLifetimes( const tracyx::CueGraph& graph )
+{
+    if( graph.passes.empty() || !ImGui::TreeNode( "Resource lifetime" ) ) return;
+    ImGui::TextDisabled( "Execution order   0 ... %zu    /    hover a bar for details", graph.passes.size() - 1 );
+    const float step = std::max( 1.0f, ImGui::GetContentRegionAvail().x * 0.45f ) / float( graph.passes.size() );
+    for( const auto& [id, resource] : graph.resources )
+    {
+        if( resource.last >= graph.passes.size() ) continue;
+        const auto pos = ImGui::GetCursorScreenPos();
+        const float height = ImGui::GetTextLineHeight();
+        const auto color = resource.slot == 0 ? IM_COL32( 126, 140, 170, 255 ) :
+            ImGui::ColorConvertFloat4ToU32( ImColor::HSV( float( resource.slot % 17 ) / 17, 0.46f, 0.88f ) );
+        ImGui::GetWindowDrawList()->AddRectFilled( { pos.x + step * resource.first, pos.y + 2 },
+            { pos.x + step * ( resource.last + 1 ), pos.y + height - 1 }, color, 2 );
+        ImGui::Dummy( { step * float( graph.passes.size() ), height } );
+        if( ImGui::IsItemHovered() )
+        {
+            ImGui::BeginTooltip();
+            ImGui::Text( "R%u   %.*s   passes %u - %u", id, int( resource.kind.size() ), resource.kind.data(),
+                resource.first, resource.last );
+            if( resource.slot ) ImGui::Text( "Alias slot %u   %.3f MiB", resource.slot, resource.bytes / MiB );
+            ImGui::EndTooltip();
+        }
+        ImGui::SameLine();
+        ImGui::Text( "%.*s", int( resource.name.size() ), resource.name.data() );
+    }
+    ImGui::TreePop();
+}
+
+/// @brief 初期・終了遷移と各 Pass の読み書き及び Queue を、実行順に展開する
+void DrawGraph( const tracyx::CueGraph& graph, const tracyx::CueGraphSample& sample, const tracyx::CueGraphSample* prev )
+{
+    if( sample.submission )
+    {
+        const auto& submit = *sample.submission;
+        ImGui::Text( "Slot %u    Fixed (aliased) %.2f MiB    Growing buffers %.2f MiB", submit.slot,
+            graph.FixedBytes() / MiB, submit.dynamicBytes / MiB );
+        if( submit.sampleFrame )
+        {
+            ImGui::Text( "DXGI local usage %.1f / %.1f MiB   (sample #%llu)",
+                submit.localUsage / MiB, submit.budget / MiB, (unsigned long long)submit.sampleFrame );
+            if( prev && prev->submission && prev->submission->sampleFrame )
+                Delta( ( double( submit.localUsage ) - prev->submission->localUsage ) / MiB, "MiB" );
+            if( ImGui::TreeNode( "DXGI memory history" ) )
+            {
+                // 選択時点より未来の計測や 500 ms の再利用区間を重複して表示しない
+                std::array<float, 120> history{};
+                size_t first = history.size();
+                auto it = graph.memorySamples.upper_bound( submit.sampleFrame );
+                while( first && it != graph.memorySamples.begin() )
+                {
+                    --it;
+                    history[--first] = float( it->second.localUsage / MiB );
+                }
+                if( history.size() - first >= 2 )
+                {
+                    ImGui::TextDisabled( "Local usage in MiB     #%llu - #%llu", (unsigned long long)it->first,
+                        (unsigned long long)submit.sampleFrame );
+                    ImGui::PlotLines( "##vram", history.data() + first, int( history.size() - first ),
+                        0, nullptr, 0, FLT_MAX, { ImGui::GetContentRegionAvail().x, 65 } );
+                }
+                else ImGui::TextDisabled( "Waiting for a second sample in this graph." );
+                ImGui::TreePop();
+            }
+        }
+    }
+    ImGui::Text( "%zu passes    %zu resources    %zu dependencies    %zu state barriers",
+        graph.passes.size(), graph.resources.size(), graph.dependencies.size(), graph.barriers.size() );
+    DrawLifetimes( graph );
+    const auto resourceName = [&]( uint32_t index ) -> std::string_view
+    {
+        const auto found = graph.resources.find( index );
+        return found == graph.resources.end() ? "?" : found->second.name;
+    };
+    const auto drawPass = [&]( uint32_t order, const tracyx::CueGraphPass& pass )
+    {
+        ImGui::PushID( int( order ) );
+        const bool open = ImGui::TreeNodeEx( "pass", ImGuiTreeNodeFlags_None, "%u  [%.*s] %.*s",
+            order, int( pass.queue.size() ), pass.queue.data(), int( pass.name.size() ), pass.name.data() );
+        if( auto time = sample.durations.find( order ); time != sample.durations.end() )
+        {
+            ImGui::SameLine();
+            ImGui::Text( "%.3f ms", time->second / 1e6 );
+            if( prev )
+            {
+                if( auto old = prev->durations.find( order ); old != prev->durations.end() )
+                    Delta( ( time->second - old->second ) / 1e6, "ms" );
+            }
+        }
+        if( open )
+        {
+            // 対応していない Shader 段の値は非表示にし、同一 Graph の前 Frame とだけ比較する
+            if( const auto stats = sample.pipeline.find( order ); stats != sample.pipeline.end() )
+            {
+                constexpr std::array labels{ "IA vertices", "IA primitives", "VS invocations", "PS invocations",
+                    "CS invocations", "AS invocations", "MS invocations", "MS primitives",
+                    "Instance candidates", "Submitted instances", "Input meshlets", "Input triangles",
+                    "Indirect draw / mesh dispatch commands" };
+                static_assert( labels.size() == std::tuple_size_v<tracyx::CueGraphSample::PipelineCounters> );
+                for( size_t i = 0; i < labels.size(); ++i )
+                {
+                    const auto count = stats->second[i];
+                    if( count < 0 ) continue;
+                    ImGui::Text( "%s   %lld", labels[i], (long long)count );
+                    if( prev )
+                    {
+                        const auto old = prev->pipeline.find( order );
+                        if( old != prev->pipeline.end() && old->second[i] >= 0 )
+                        {
+                            ImGui::SameLine();
+                            ImGui::TextDisabled( "(%+lld)", (long long)( count - old->second[i] ) );
+                        }
+                    }
+                }
+            }
+            const auto [depBegin, depEnd] = graph.dependencies.equal_range( order );
+            for( auto it = depBegin; it != depEnd; ++it )
+            {
+                const auto dep = std::find_if( graph.passes.begin(), graph.passes.end(),
+                    [&]( const auto& item ) { return item.second.handle == it->second; } );
+                if( dep == graph.passes.end() ) ImGui::TextDisabled( "Missing dependency %u", it->second );
+                else ImGui::Text( "Needs %u  [%.*s] %.*s", dep->first, int( dep->second.queue.size() ),
+                    dep->second.queue.data(), int( dep->second.name.size() ), dep->second.name.data() );
+                if( const auto wait = sample.waits.find( { order, it->second } ); wait != sample.waits.end() )
+                    ImGui::TextColored( { 1, 0.78f, 0.42f, 1 }, "  Queue wait for fence %llu",
+                        (unsigned long long)wait->second );
+            }
+            const auto [useBegin, useEnd] = graph.uses.equal_range( order );
+            for( auto it = useBegin; it != useEnd; ++it )
+            {
+                const auto& use = it->second;
+                const auto name = resourceName( use.resource );
+                ImGui::Text( "%.*s  %.*s  (%.*s)", int( use.access.size() ), use.access.data(),
+                    int( name.size() ), name.data(), int( use.state.size() ), use.state.data() );
+            }
+            const auto [first, last] = graph.barriers.equal_range( order );
+            for( auto it = first; it != last; ++it )
+            {
+                const auto& b = it->second;
+                const auto name = resourceName( b.resource );
+                ImGui::TextDisabled( "%.*s %.*s  %.*s  %.*s -> %.*s", int( b.phase.size() ), b.phase.data(),
+                    int( b.kind.size() ), b.kind.data(), int( name.size() ), name.data(), int( b.before.size() ),
+                    b.before.data(), int( b.after.size() ), b.after.data() );
+            }
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+    };
+    // 階層表示時も各行に元の実行番号を残す。複数 Queue が重なるため合算値は経過時間と区別する
+    const bool dual = std::any_of( graph.passes.begin(), graph.passes.end(),
+        []( const auto& item ) { return item.second.name.starts_with( "Secondary." ); } );
+    constexpr std::array groups{ "Scene View", "Game View", "Effect preview", "Shared / other" };
+    for( const auto* group : groups )
+    {
+        size_t count = 0;
+        size_t valid = 0;
+        double total = 0;
+        double previous = 0;
+        bool comparable = prev != nullptr;
+        for( const auto& [order, pass] : graph.passes )
+        {
+            if( graph.View( pass.name, dual ) != group ) continue;
+            ++count;
+            const auto time = sample.durations.find( order );
+            if( time == sample.durations.end() )
+            {
+                comparable = false;
+                continue;
+            }
+            ++valid;
+            total += time->second / 1e6;
+            if( prev && prev->durations.contains( order ) ) previous += prev->durations.at( order ) / 1e6;
+            else comparable = false;
+        }
+        if( !count ) continue;
+        const bool open = ImGui::TreeNodeEx( group, ImGuiTreeNodeFlags_DefaultOpen );
+        ImGui::SameLine();
+        if( valid )
+        {
+            ImGui::Text( "Pass sum %.3f ms   (%zu/%zu)", total, valid, count );
+            if( comparable ) Delta( total - previous, "ms" );
+        }
+        else ImGui::TextDisabled( "No GPU times for %zu passes", count );
+        if( open )
+        {
+            for( const auto& [order, pass] : graph.passes )
+            {
+                if( graph.View( pass.name, dual ) == group ) drawPass( order, pass );
+            }
+            ImGui::TreePop();
+        }
+    }
+}
+} // namespace
+
+void Panel::DrawFrameDetails( const Worker& worker, const std::function<void( const FrameImage& )>& drawImage )
 {
     if( m_selectedFrame < 0 || !m_selectedFrames ) return;
     const auto id = DisplayFrameId( worker, *m_selectedFrames, m_selectedFrame );
     if( id == 0 ) return;
 
     const auto* viewport = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos( { viewport->WorkPos.x + std::max( 0.0f, viewport->WorkSize.x - 416.0f ),
-        viewport->WorkPos.y + 120.0f }, ImGuiCond_FirstUseEver );
-    ImGui::SetNextWindowSize( { 400, 490 }, ImGuiCond_FirstUseEver );
+    const auto width = std::min( 650.0f, viewport->WorkSize.x * 0.85f );
+    ImGui::SetNextWindowPos( { viewport->WorkPos.x + std::max( 0.0f, viewport->WorkSize.x - width - 16 ),
+        viewport->WorkPos.y + 64.0f }, ImGuiCond_FirstUseEver );
+    ImGui::SetNextWindowSize( { width, std::min( 760.0f, viewport->WorkSize.y * 0.8f ) }, ImGuiCond_FirstUseEver );
     if( std::exchange( m_focusFrameDetails, false ) ) ImGui::SetNextWindowFocus();
     bool open = true;
-    if( ImGui::Begin( "Frame Details", &open ) )
+    if( ImGui::Begin( "Frame Details", &open, ImGuiWindowFlags_HorizontalScrollbar ) )
     {
         const auto timing = []( const char* label, double milliseconds ) {
             ImGui::Text( "%s  %.3f ms", label, milliseconds );
@@ -515,7 +920,71 @@ void Panel::DrawFrameDetails( const Worker& worker )
             if( nanoseconds ) timing( label, *nanoseconds / 1'000'000.0 );
         };
 
+        const auto& trace = m_cueFrames.Trace( worker );
+        const auto frame = trace.Frame( id );
         ImGui::Text( "CueEngine Frame %llu", static_cast<unsigned long long>( id ) );
+        ImGui::SameLine();
+        if( ImGui::SmallButton( "Pin as baseline" ) ) m_baselineFrame = id;
+        if( m_baselineFrame )
+        {
+            ImGui::SameLine();
+            if( ImGui::SmallButton( "Use previous frame" ) ) m_baselineFrame = 0;
+        }
+        const auto reference = m_baselineFrame ? m_baselineFrame : id - 1;
+        const auto prev = trace.Frame( reference );
+        const auto* prevCpu = m_cueFrames.CpuSpans( reference );
+        if( reference ) ImGui::TextDisabled( "Changes vs. frame %llu when available", (unsigned long long)reference );
+        const auto previousIndex = FindFrameIndex( worker, *m_selectedFrames, reference );
+        const auto spanMs = [&]( size_t index ) {
+            return ( worker.GetFrameEnd( *m_selectedFrames, index ) - worker.GetFrameBegin( *m_selectedFrames, index ) ) / 1e6;
+        };
+        if( static_cast<size_t>( m_selectedFrame + 1 ) < worker.GetFrameCount( *m_selectedFrames ) )
+        {
+            timing( "Frame interval", spanMs( m_selectedFrame ) );
+            if( previousIndex >= 0 && static_cast<size_t>( previousIndex + 1 ) < worker.GetFrameCount( *m_selectedFrames ) )
+                Delta( spanMs( m_selectedFrame ) - spanMs( previousIndex ), "ms" );
+        }
+        // 前後の Frame で補完せず、選択した区間に関連付けられた画像だけを表示する
+        if( const auto* image = worker.GetFrameImage( *m_selectedFrames, m_selectedFrame ) )
+        {
+            if( image->frameRef == uint32_t( m_selectedFrame ) && ImGui::CollapsingHeader( "Frame image", ImGuiTreeNodeFlags_DefaultOpen ) )
+                drawImage( *image );
+        }
+        else if( worker.GetFrameImageCount() ) ImGui::TextDisabled( "No image recorded for this frame." );
+        const auto& diagnostics = trace.Diagnostics();
+        if( !diagnostics.empty() )
+        {
+            const auto show = [&]( uint64_t number, const tracyx::CueGpuDiagnostic& entry )
+            {
+                const auto* graph = trace.Graph( entry.plan );
+                std::string_view name = "(missing pass)";
+                if( graph && graph->passes.contains( entry.pass ) ) name = graph->passes.at( entry.pass ).name;
+                const auto color = entry.kind == "Assert" ? ImVec4{ 1, 0.4f, 0.32f, 1 } :
+                    entry.dropped ? ImVec4{ 1, 0.76f, 0.32f, 1 } : ImVec4{ 0.5f, 0.85f, 1, 1 };
+                ImGui::TextColored( color, "#%llu  Graph %llu / %u %.*s    %.*s",
+                    (unsigned long long)number, (unsigned long long)entry.plan, entry.pass,
+                    int( name.size() ), name.data(), int( entry.kind.size() ), entry.kind.data() );
+                if( entry.dropped ) ImGui::Text( "  %u records dropped at the GPU limit", entry.dropped );
+                else ImGui::Text( "  ID %u   thread (%u,%u,%u)   data (%u,%u,%u)", entry.code,
+                    entry.thread[0], entry.thread[1], entry.thread[2], entry.values[0], entry.values[1], entry.values[2] );
+            };
+            const auto [first, end] = diagnostics.equal_range( id );
+            if( first != end )
+            {
+                ImGui::SeparatorText( "GPU diagnostics" );
+                for( auto it = first; it != end; ++it ) show( id, it->second );
+            }
+            if( ImGui::TreeNode( "GPU history (up to 128 previous records)" ) )
+            {
+                auto it = first;
+                for( int i = 0; i < 128 && it != diagnostics.begin(); ++i )
+                {
+                    --it;
+                    show( it->first, it->second );
+                }
+                ImGui::TreePop();
+            }
+        }
         ImGui::SeparatorText( "CPU" );
         const auto* cpu = m_cueFrames.CpuSpans( id );
         constexpr const char* names[] = { "Main", "Update", "Render", "DXGI.Present" };
@@ -525,14 +994,14 @@ void Panel::DrawFrameDetails( const Worker& worker )
             {
                 const auto& span = *( *cpu )[i];
                 timing( names[i], ( span.end - span.begin ) / 1'000'000.0 );
+                if( prevCpu && ( *prevCpu )[i] )
+                {
+                    const auto& old = *( *prevCpu )[i];
+                    Delta( ( double( span.end - span.begin ) - ( old.end - old.begin ) ) / 1e6, "ms" );
+                }
             }
             else ImGui::TextDisabled( "%s  unavailable", names[i] );
         }
-
-        ImGui::SeparatorText( "GPU Passes" );
-        const auto& passes = m_cueFrames.GpuPasses( worker, id );
-        for( const auto& pass : passes ) timing( pass.name.c_str(), pass.milliseconds );
-        if( passes.empty() ) ImGui::TextDisabled( "No GPU pass samples for this frame." );
 
         ImGui::SeparatorText( "PresentMon" );
         bool foundPresent = false;
@@ -562,6 +1031,27 @@ void Panel::DrawFrameDetails( const Worker& worker )
             }
         }
         if( !foundPresent ) ImGui::TextDisabled( "No matched PresentMon event for this frame." );
+        DrawSceneMetrics( frame, prev );
+        DrawMemory( trace, id, reference );
+        bool hasPlan = false;
+        for( const auto& [plan, sample] : frame.graphs )
+        {
+            const auto* graph = trace.Graph( plan );
+            if( !graph || graph->passes.empty() ) continue;
+            hasPlan = true;
+            const auto title = "FrameGraph " + std::to_string( plan );
+            ImGui::SeparatorText( title.c_str() );
+            ImGui::PushID( title.c_str() );
+            const auto old = prev.graphs.find( plan );
+            DrawGraph( *graph, sample, old == prev.graphs.end() ? nullptr : &old->second );
+            ImGui::PopID();
+        }
+        if( !hasPlan || ImGui::CollapsingHeader( "All GPU messages" ) )
+        {
+            if( !hasPlan ) ImGui::SeparatorText( "GPU Passes" );
+            for( const auto& [name, ms] : frame.passes ) ImGui::Text( "%.*s  %.3f ms", int( name.size() ), name.data(), ms );
+            if( frame.passes.empty() ) ImGui::TextDisabled( "No GPU pass samples for this frame." );
+        }
     }
     ImGui::End();
     if( !open ) m_selectedFrame = -1;
@@ -569,22 +1059,30 @@ void Panel::DrawFrameDetails( const Worker& worker )
 
 void Panel::Draw( const std::string& traceFile, Worker& worker, const FrameData* frames,
     int64_t viewBegin, int64_t viewEnd, int frameHover,
-    const std::function<void( int64_t, int64_t )>& zoom )
+    const std::function<void( int64_t, int64_t )>& zoom,
+    const std::function<void( const FrameImage& )>& drawImage )
 {
-    if( traceFile.empty() )
+    if( traceFile != m_traceFile || ( m_livePid != 0 && worker.GetPid() != m_livePid ) )
+    {
+        if( m_livePid != 0 || !m_traceFile.empty() )
+        {
+            m_cueFrames = {};
+            m_cueFrames.Update( worker );
+        }
+        StopLive();
+        ResetSession();
+        m_traceFile = traceFile;
+        m_autoLoadChecked = false;
+    }
+    if( traceFile.empty() && m_sessionDirectory.empty() )
     {
         StartLive( static_cast<uint32_t>( worker.GetPid() ) );
         PollLive( worker, frames );
     }
-    if( traceFile != m_traceFile )
-    {
-        m_traceFile = traceFile;
-        m_autoLoadChecked = false;
-    }
     if( !m_autoLoadChecked && !traceFile.empty() )
     {
         m_autoLoadChecked = true;
-        const auto directory = std::filesystem::path( traceFile ).parent_path();
+        const auto directory = std::filesystem::absolute( std::filesystem::u8path( traceFile ) ).parent_path();
         if( std::filesystem::exists( directory / "session.json" ) )
         {
             const auto path = directory.u8string();
@@ -613,50 +1111,110 @@ void Panel::Draw( const std::string& traceFile, Worker& worker, const FrameData*
     ImGui::SameLine();
     if( ImGui::Button( "Load" ) )
     {
-        Load( std::filesystem::path( m_path.data() ) );
+        // 記録の確認中に Pipe が同じ Session へ追記しないよう、受信を先に終了する
+        StopLive();
+        Load( std::filesystem::u8path( m_path.data() ) );
         if( m_loaded ) Align( worker, frames );
     }
-    if( m_loaded && m_anchorCount == 0 && frames && worker.GetFrameCount( *frames ) >= 2 ) Align( worker, frames );
+    if( traceFile.empty() && !m_sessionDirectory.empty() )
+    {
+        ImGui::SameLine();
+        if( ImGui::Button( "Resume live" ) )
+        {
+            ResetSession();
+            m_status = "Reconnecting to Live Agent";
+        }
+    }
+    if( m_loaded && m_livePid == 0 && m_anchorCount < 2 && frames && worker.GetFrameCount( *frames ) >= 2 &&
+        std::chrono::steady_clock::now() - m_lastAlignment >= std::chrono::milliseconds( 500 ) )
+    {
+        Align( worker, frames );
+        m_lastAlignment = std::chrono::steady_clock::now();
+    }
     ImGui::TextUnformatted( m_status.c_str() );
     if( !m_loaded )
     {
         ImGui::End();
-        DrawFrameDetails( worker );
+        DrawFrameDetails( worker, drawImage );
         return;
     }
     if( ImGui::CollapsingHeader( "Compare sessions" ) )
     {
-        ImGui::InputText( "Before session directory", m_comparePath.data(), m_comparePath.size() );
-        ImGui::SameLine();
-        if( ImGui::Button( "Compare with current" ) )
+        if( ImGui::InputText( "Before session directory", m_comparePath.data(), m_comparePath.size() ) )
         {
-            tracyx::Session baseline;
-            m_hasComparison = tracyx::LoadSession( std::filesystem::u8path( m_comparePath.data() ), baseline, m_comparisonError );
-            if( m_hasComparison ) m_comparison = tracyx::CompareSessions( baseline, m_session );
+            m_hasComparison = false;
+            m_filters = {};
         }
+        ImGui::SameLine();
+        const auto compare = [&] {
+            tracyx::Session baseline;
+            m_comparisonError.clear();
+            m_hasComparison = tracyx::LoadSession( std::filesystem::u8path( m_comparePath.data() ), baseline, m_comparisonError );
+            if( m_hasComparison )
+                m_comparison = tracyx::CompareSessions( baseline, m_session, m_filters );
+        };
+        if( ImGui::Button( "Compare with current" ) ) compare();
         if( !m_comparisonError.empty() ) ImGui::TextUnformatted( m_comparisonError.c_str() );
         if( m_hasComparison )
         {
-            const auto metric = []( const char* name, const tracyx::MetricComparison& values ) {
-                ImGui::Text( "%s | before n=%zu mean %.3f P50 %.3f P95 %.3f P99 %.3f ms",
-                    name, values.before.count, values.before.meanNs / 1'000'000.0,
-                    values.before.p50Ns / 1'000'000.0, values.before.p95Ns / 1'000'000.0,
-                    values.before.p99Ns / 1'000'000.0 );
-                ImGui::Text( "after n=%zu mean %.3f P50 %.3f P95 %.3f P99 %.3f ms | P95 %+0.1f%% P99 %+0.1f%%",
-                    values.after.count, values.after.meanNs / 1'000'000.0,
-                    values.after.p50Ns / 1'000'000.0, values.after.p95Ns / 1'000'000.0,
-                    values.after.p99Ns / 1'000'000.0, values.p95ChangePercent, values.p99ChangePercent );
+            if( m_livePid ) ImGui::TextDisabled( "Snapshot at comparison time. Compare again to refresh." );
+            const auto select = []( const char* label, const std::vector<uint64_t>& ids, std::optional<uint64_t>& id ) {
+                if( ids.empty() ) return false;
+                bool changed = false;
+                const auto preview = id ? std::to_string( *id ) :
+                    ids.size() == 1 ? std::to_string( ids.front() ) + " (Auto)" : "Select one";
+                if( ImGui::BeginCombo( label, preview.c_str() ) )
+                {
+                    if( ImGui::Selectable( "Auto (single source)", !id ) )
+                    {
+                        id.reset();
+                        changed = true;
+                    }
+                    for( auto key : ids )
+                    {
+                        if( ImGui::Selectable( std::to_string( key ).c_str(), key == id ) )
+                        {
+                            id = key;
+                            changed = true;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                return changed;
             };
-            metric( "Frame", m_comparison.frame );
-            metric( "Present interval", m_comparison.present );
-            metric( "GPU work duration", m_comparison.gpuWork );
+            bool changed = false;
+            const auto metric = [&]( const char* name, const tracyx::MetricComparison& values, tracyx::MetricFilter& filter ) {
+                ImGui::PushID( name );
+                ImGui::SeparatorText( name );
+                changed |= select( "Before ID", values.beforeIds, filter.before );
+                changed |= select( "After ID", values.afterIds, filter.after );
+                const auto distribution = []( const char* label, const auto& dist ) {
+                    if( !dist.count ) ImGui::Text( "%s n=0 | unavailable", label );
+                    else ImGui::Text( "%s n=%zu mean %.3f P50 %.3f P95 %.3f P99 %.3f ms", label, dist.count,
+                        dist.meanNs / 1e6, dist.p50Ns / 1e6, dist.p95Ns / 1e6, dist.p99Ns / 1e6 );
+                };
+                distribution( "Before", values.before );
+                distribution( "After", values.after );
+                if( values.p95ChangePercent ) ImGui::Text( "P95 %+.1f%%", *values.p95ChangePercent );
+                else ImGui::TextUnformatted( "P95 N/A" );
+                ImGui::SameLine();
+                if( values.p99ChangePercent ) ImGui::Text( "P99 %+.1f%%", *values.p99ChangePercent );
+                else ImGui::TextUnformatted( "P99 N/A" );
+                ImGui::PopID();
+            };
+            metric( "Frame interval / series", m_comparison.frame, m_filters.series );
+            metric( "Displayed interval / swap chain", m_comparison.present, m_filters.swapChain );
+            metric( "GPU duration per command list / queue", m_comparison.gpuWork, m_filters.queue );
             for( const auto& warning : m_comparison.warnings ) ImGui::Text( "Caution: %s", warning.c_str() );
+            if( changed ) compare();
         }
     }
-    const auto hoverFrameId = frameHover >= 0 && static_cast<size_t>( frameHover ) < m_frameIdByIndex.size()
-        ? m_frameIdByIndex[frameHover] : 0;
+    const auto hover = m_frameIdByIndex.find( static_cast<size_t>( frameHover ) );
+    const auto hoverFrameId = frameHover >= 0 && hover != m_frameIdByIndex.end() ? hover->second : 0;
     if( hoverFrameId != 0 ) m_lastHoverFrameId = hoverFrameId;
-    if( ImGui::CollapsingHeader( "PIX Captures", ImGuiTreeNodeFlags_DefaultOpen ) )
+    if( m_sessionDirectory.empty() || m_livePid != 0 )
+        ImGui::TextDisabled( "PIX attachment unavailable during live capture. Load a saved session first." );
+    else if( ImGui::CollapsingHeader( "PIX Captures", ImGuiTreeNodeFlags_DefaultOpen ) )
     {
         ImGui::InputText( "Existing .wpix", m_pixPath.data(), m_pixPath.size() );
         ImGui::SameLine();
@@ -741,14 +1299,15 @@ void Panel::Draw( const std::string& traceFile, Worker& worker, const FrameData*
             ImGui::PopID();
         }
     }
-    std::vector<uint64_t> seriesIds;
-    for( const auto& event : m_session.events )
+    auto& seriesIds = m_seriesIds;
+    for( ; m_seriesScanned < m_session.events.size(); ++m_seriesScanned )
     {
+        const auto& event = m_session.events[m_seriesScanned];
         if( event.kind != tracyx::EventKind::FrameAnchor || event.frameLinks.empty() ) continue;
-        const auto seriesId = event.frameLinks.front().seriesId;
-        if( std::find( seriesIds.begin(), seriesIds.end(), seriesId ) == seriesIds.end() ) seriesIds.push_back( seriesId );
+        const auto id = event.frameLinks.front().seriesId;
+        const auto it = std::lower_bound( seriesIds.begin(), seriesIds.end(), id );
+        if( it == seriesIds.end() || *it != id ) seriesIds.insert( it, id );
     }
-    std::sort( seriesIds.begin(), seriesIds.end() );
     if( !seriesIds.empty() && std::find( seriesIds.begin(), seriesIds.end(), m_seriesId ) == seriesIds.end() )
     {
         m_seriesId = seriesIds.front();
@@ -771,9 +1330,11 @@ void Panel::Draw( const std::string& traceFile, Worker& worker, const FrameData*
         }
         ImGui::EndCombo();
     }
-    ImGui::Text( "External events: %zu | aligned: %zu | outside anchors: %zu | anchors: %zu | fit residual: %llu ns",
-        m_session.events.size(), m_aligned.size(), m_unaligned, m_anchorCount,
-        static_cast<unsigned long long>( m_residual ) );
+    ImGui::Text( "External events: %zu | aligned: %zu | unaligned: %zu | anchors: %zu",
+        m_session.events.size(), m_aligned.size(), m_unaligned, m_anchorCount );
+    if( const auto residual = m_session.manifest.clockResidualNs )
+        ImGui::Text( "Clock fit residual: %llu ns", static_cast<unsigned long long>( *residual ) );
+    else ImGui::TextUnformatted( "Clock fit residual unavailable. Alignment quality is unknown." );
     ImGui::Text( "ETW losses: %llu | Agent drops: %llu | Bridge missing: %llu",
         static_cast<unsigned long long>( m_session.manifest.lostEvents ),
         static_cast<unsigned long long>( m_session.manifest.queueDrops ),
@@ -792,9 +1353,15 @@ void Panel::Draw( const std::string& traceFile, Worker& worker, const FrameData*
     if( m_unaligned )
         ImGui::Text( "Unaligned: outside anchors %zu | process mismatch %zu | unconvertible clock %zu",
             m_outsideAnchors, m_processMismatch, m_unconvertibleClock );
-    if( m_livePid != 0 ) ImGui::Text( "Pipe backlog: %llu | Viewer drops: %llu",
-        static_cast<unsigned long long>( m_liveBacklog ), static_cast<unsigned long long>( m_viewerDrops.load() ) );
-    if( m_livePid != 0 ) ImGui::Text( "Bridge anchors received: %zu", m_liveLastAnchorCount );
+    if( m_livePid != 0 )
+    {
+        ImGui::Text( "Pipe backlog: %llu | Viewer drops: %llu | Retired: %llu | Retained anchors: %zu",
+            static_cast<unsigned long long>( m_liveBacklog ),
+            static_cast<unsigned long long>( m_session.manifest.viewerDrops ),
+            static_cast<unsigned long long>( m_window.retired ), m_window.anchors );
+        ImGui::SliderInt( "Live event history", &m_historyLimit, 4096, 1000000, "%d", ImGuiSliderFlags_AlwaysClamp );
+        if( m_window.retired ) ImGui::TextDisabled( "Only the retained live window is available for analysis." );
+    }
     if( m_hovered > 0 && m_hovered <= m_session.events.size() )
     {
         if( ImGui::Button( "Inspect hovered event" ) ) m_selected = m_hovered;
@@ -856,7 +1423,8 @@ void Panel::Draw( const std::string& traceFile, Worker& worker, const FrameData*
     {
         const auto width = std::max( 1.0f, ImGui::GetContentRegionAvail().x );
         constexpr float rowHeight = 22.0f;
-        const auto first = m_aligned.begin();
+        const auto first = m_aligned.begin() +
+            ( std::lower_bound( m_prefixEnd.begin(), m_prefixEnd.end(), viewBegin ) - m_prefixEnd.begin() );
         using Lane = std::tuple<uint8_t, uint64_t, uint64_t>;
         const auto laneOf = []( const tracyx::Event& event ) -> Lane {
             if( event.source == tracyx::Source::PresentMon ) return { 1, event.swapChainId, 0 };
@@ -866,25 +1434,33 @@ void Panel::Draw( const std::string& traceFile, Worker& worker, const FrameData*
                 return { 3, event.resourceId, 0 };
             return { 0, event.queueId, 0 };
         };
-        std::vector<Lane> lanes;
+        std::set<Lane> distinctLanes;
         for( auto it = first; it != m_aligned.end() && it->begin < viewEnd; ++it )
         {
             if( it->end < viewBegin ) continue;
             const auto& event = m_session.events[it->index];
             const Lane lane = laneOf( event );
-            if( std::find( lanes.begin(), lanes.end(), lane ) == lanes.end() ) lanes.push_back( lane );
+            distinctLanes.insert( lane );
         }
         if( m_selected > 0 && m_selected <= m_session.events.size() )
         {
             const auto& selected = m_session.events[m_selected - 1];
             if( std::get<0>( laneOf( selected ) ) == 0 && selected.commandListId != 0 )
-                lanes.push_back( { 0, selected.queueId, selected.commandListId } );
+                distinctLanes.insert( { 0, selected.queueId, selected.commandListId } );
         }
-        std::sort( lanes.begin(), lanes.end() );
-        lanes.erase( std::unique( lanes.begin(), lanes.end() ), lanes.end() );
-        const auto omittedLanes = lanes.size() > 48 ? lanes.size() - 48 : 0;
-        if( omittedLanes ) lanes.resize( 48 );
-        if( omittedLanes ) ImGui::Text( "%zu lanes omitted", omittedLanes );
+        ImGui::SliderInt( "Lanes per page", &m_laneLimit, 1, 128, "%d", ImGuiSliderFlags_AlwaysClamp );
+        ImGui::SliderInt( "Visible event budget", &m_eventLimit, 100, 100000, "%d", ImGuiSliderFlags_AlwaysClamp );
+        const int lastPage = distinctLanes.empty() ? 0 : static_cast<int>( ( distinctLanes.size() - 1 ) / m_laneLimit );
+        m_lanePage = std::clamp( m_lanePage, 0, lastPage );
+        if( lastPage )
+        {
+            ImGui::SliderInt( "Lane page (zero-based)", &m_lanePage, 0, lastPage, "%d", ImGuiSliderFlags_AlwaysClamp );
+            ImGui::Text( "%zu total lanes | page %d of %d", distinctLanes.size(), m_lanePage + 1, lastPage + 1 );
+        }
+        std::vector<Lane> lanes;
+        auto entry = std::next( distinctLanes.begin(), m_lanePage * m_laneLimit );
+        while( entry != distinctLanes.end() && lanes.size() < static_cast<size_t>( m_laneLimit ) )
+            lanes.push_back( *entry++ );
         const auto origin = ImGui::GetCursorScreenPos();
         const auto height = rowHeight * std::max<size_t>( 1, lanes.size() );
         ImGui::InvisibleButton( "DX lanes", { width, height } );
@@ -904,15 +1480,23 @@ void Panel::Draw( const std::string& traceFile, Worker& worker, const FrameData*
                 label.c_str() );
             draw->AddLine( { origin.x, top + rowHeight - 1 }, { origin.x + width, top + rowHeight - 1 }, IM_COL32( 80, 80, 80, 255 ) );
         }
-        size_t drawn = 0;
-        for( auto it = first; it != m_aligned.end() && it->begin < viewEnd && drawn < 20'000; ++it )
+        size_t visible = 0;
+        for( auto it = first; it != m_aligned.end() && it->begin < viewEnd; ++it )
         {
             if( it->end < viewBegin ) continue;
-            ++drawn;
             const auto& event = m_session.events[it->index];
             const Lane lane = laneOf( event );
             const auto rowIt = std::lower_bound( lanes.begin(), lanes.end(), lane );
-            if( rowIt == lanes.end() || *rowIt != lane ) continue;
+            const bool inRow = rowIt != lanes.end() && *rowIt == lane;
+            auto detail = lanes.end();
+            if( event.source != tracyx::Source::PresentMon && event.commandListId != 0 )
+            {
+                const Lane detailLane{ 0, event.queueId, event.commandListId };
+                detail = std::lower_bound( lanes.begin(), lanes.end(), detailLane );
+                if( detail != lanes.end() && *detail != detailLane ) detail = lanes.end();
+            }
+            if( !inRow && detail == lanes.end() ) continue;
+            if( ++visible > static_cast<size_t>( m_eventLimit ) ) continue;
             const auto left = origin.x + static_cast<float>( std::clamp( ( it->begin - viewBegin ) / span, 0.0, 1.0 ) * width );
             const auto right = origin.x + std::max( 2.0f, static_cast<float>( std::clamp( ( it->end - viewBegin ) / span, 0.0, 1.0 ) * width ) );
             const auto color = event.source == tracyx::Source::PresentMon
@@ -943,18 +1527,12 @@ void Panel::Draw( const std::string& traceFile, Worker& worker, const FrameData*
                     }
                 }
             };
-            drawInRow( static_cast<size_t>( rowIt - lanes.begin() ) );
-            if( event.source != tracyx::Source::PresentMon && event.commandListId != 0 && m_selected > 0 && m_selected <= m_session.events.size() &&
-                event.queueId == m_session.events[m_selected - 1].queueId &&
-                event.commandListId == m_session.events[m_selected - 1].commandListId )
-            {
-                const Lane detailLane{ 0, event.queueId, event.commandListId };
-                const auto detail = std::lower_bound( lanes.begin(), lanes.end(), detailLane );
-                if( detail != lanes.end() && *detail == detailLane )
-                    drawInRow( static_cast<size_t>( detail - lanes.begin() ) );
-            }
+            if( inRow ) drawInRow( static_cast<size_t>( rowIt - lanes.begin() ) );
+            if( detail != lanes.end() ) drawInRow( static_cast<size_t>( detail - lanes.begin() ) );
         }
-        if( drawn == 20'000 ) ImGui::TextUnformatted( "Event drawing limited to 20,000 events in this view." );
+        if( visible > static_cast<size_t>( m_eventLimit ) )
+            ImGui::Text( "Visible events: %zu | omitted: %zu. Zoom in or increase the budget.",
+                visible, visible - m_eventLimit );
     }
 
     if( m_selected > 0 && m_selected <= m_session.events.size() )
@@ -1037,7 +1615,7 @@ void Panel::Draw( const std::string& traceFile, Worker& worker, const FrameData*
         }
     }
     ImGui::End();
-    DrawFrameDetails( worker );
+    DrawFrameDetails( worker, drawImage );
 }
 
 } // namespace tracy::tracyx_viewer

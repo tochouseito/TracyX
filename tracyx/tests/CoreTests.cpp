@@ -2,6 +2,7 @@
 #include "tracyx/Correlation.hpp"
 #include "tracyx/Diagnostics.hpp"
 #include "tracyx/Comparison.hpp"
+#include "tracyx/CueFrameTrace.hpp"
 #include "tracyx/FrameBridge.hpp"
 #include "tracyx/LiveProtocol.hpp"
 #include "tracyx/Session.hpp"
@@ -15,9 +16,93 @@
 #include <fstream>
 #include <iostream>
 
+/// @brief 保存済み Capture と同じ文字列を、順不同・欠落・同名 Pass を含めて検証する
+static void CheckCueFrameTrace()
+{
+    tracyx::CueFrameTrace trace;
+    trace.Add( "CueMem1 52 1024 128 64 256 384 50 2048" );
+    trace.Add( "CueMem1 51 1024 128 64 256 384 53 2048" );
+    trace.Add( "CueMem1 52 512 128 64 256 384 52" );
+    assert( trace.Memory().size() == 1 && trace.Memory().at( 52 ).held == 1024 );
+    assert( trace.Memory().at( 52 ).copy == 384 && trace.Memory().at( 52 ).workingSet == 2048 );
+    assert( tracyx::CueGraph::View( "Secondary.MeshPass", true ) == "Game View" );
+    assert( tracyx::CueGraph::View( "MeshPass", true ) == "Scene View" );
+    assert( tracyx::CueGraph::View( "Scene.Upload", true ) == "Shared / other" );
+    assert( tracyx::CueGraph::View( "Scene.RayPrepare", true ) == "Shared / other" );
+    assert( tracyx::CueGraph::View( "Scene.RayPrepare", false ) == "Shared / other" );
+    trace.Add( "CueFG1 8 W 52 1 7 123" );
+    trace.Add( "CueFG1 8 S 52 1 0 0 0 0 20 -1 -1 -1 100 64 21 681 13" );
+    trace.Add( "CueFG1 8 T 52 2 450000" );
+    trace.Add( "CueFG1 8 S 52 2 96 32 58 3840 0 -1 -1 -1" );
+    trace.Add( "CueFG1 8 S 52 0 0 0 0 190 0 7 82 2128 24 13 711 2835" );
+    trace.Add( "CueFG1 8 S 53 0 100 40 50 8880 0" );
+    trace.Add( "CueFG1 8 S 53 1 100 40 50 8880 0 -2 -1 -1" );
+    trace.Add( "CueFG1 8 G 52 2 Assert 101 2 3 4 11 22 33 0" );
+    trace.Add( "CueFG1 8 G 52 2 Overflow 0 0 0 0 0 0 0 3" );
+    trace.Add( "CueFG1 8 G 51 1 Printf 100 0 0 0 2 4 8 0" );
+    trace.Add( "CueFG1 8 G 53 1 Overflow 0 0 0 0 0 0 0 0" );
+    trace.Add( "CueFG1 8 G 53 1 Assert 0 0" );
+    assert( trace.Diagnostics().size() == 3 && trace.Diagnostics().begin()->first == 51 );
+    assert( trace.Diagnostics().find( 52 )->second.values[2] == 33 && trace.Diagnostics().rbegin()->second.dropped == 3 );
+    trace.Add( "CueFG1 8 T 52 0 120000 -1" );
+    trace.Add( "CueFG1 8 F 52 1 192 45 2300 4600" );
+    trace.Add( "CueFG1 8 F 45 0 192 45 2300 4600" );
+    trace.Add( "CueFG1 8 F 14 1 128 14 2200 4600" );
+    trace.Add( "CueFG1 8 P 0 7 Graphics First Pass" );
+    trace.Add( "CueFG1 8 P 1 2 Compute Second" );
+    trace.Add( "CueFG1 8 P 2 3 Graphics First Pass" );
+    trace.Add( "CueFG1 8 D 1 7" );
+    trace.Add( "CueFG1 8 D 1 7" );
+    trace.Add( "CueFG1 8 R 4 0 1 Texture 1 512 Scene Depth" );
+    trace.Add( "CueFG1 8 R 6 2 2 Texture 1 256 Other" );
+    trace.Add( "CueFG1 8 R 7 0 1 Buffer 2 128 Indirect" );
+    trace.Add( "CueFG1 8 R 9 0 2 Imported 0 0 SwapChain" );
+    trace.Add( "CueFG1 8 R 8 2 1 Texture 1 256 Invalid" );
+    trace.Add( "CueFG1 8 U 1 4 Read NonPixelRead" );
+    trace.Add( "CueFG1 8 B 1 Before 4 Transition DepthWrite NonPixelRead" );
+    trace.Add( "CueFG1 9 T 52 0 320000" );
+    trace.Add( "CueFG1 8 T 51 0 220000" );
+    trace.Add( "GPU First Pass frame 52 0.120 ms" );
+    trace.Add( "DrawCandidates Game View frame 52 mode GPU SECTION 1234 -> 784" );
+    trace.Add( "SceneTriangles Game View frame 52 9831" );
+    trace.Add( "SceneWork frame 52 mode GPU SECTION indirect GPU prepare_us 110 indirect_us 42 upload_bytes 8192" );
+    trace.Add( "CueFG1 8 T 52 123456789012345678901234 4" );
+    trace.Add( "CueFG1 8 F 52 0 192 53 2600 4900" );
+    trace.Add( "GPU Invalid frame 52 nan ms" );
+    trace.Add( "CueFG1 8 T 53 0 -2" );
+    assert( trace.Frame( 53 ).graphs.empty() );
+    const auto frame = trace.Frame( 52 );
+    const auto& graph = frame.graphs.at( 8 );
+    assert( graph.submission->budget == 4600 && graph.submission->dynamicBytes == 192 );
+    assert( graph.durations.size() == 2 && graph.durations.at( 0 ) == 120000 && graph.durations.at( 2 ) == 450000 );
+    assert( graph.pipeline.size() == 3 && graph.pipeline.at( 0 )[7] == 2128 && graph.pipeline.at( 2 )[7] == -1 );
+    assert( graph.waits.at( { 1, 7 } ) == 123 && graph.pipeline.at( 1 )[12] == 13 );
+    assert( graph.pipeline.at( 2 )[12] == -1 && graph.pipeline.at( 0 )[12] == -1 );
+    assert( graph.pipeline.at( 2 )[2] == 58 && graph.pipeline.at( 2 )[4] == 0 );
+    assert( graph.pipeline.at( 0 )[11] == 2835 && graph.pipeline.at( 2 )[11] == -1 );
+    assert( frame.graphs.at( 9 ).durations.at( 0 ) == 320000 && !frame.graphs.at( 9 ).submission );
+    assert( trace.Frame( 51 ).graphs.at( 8 ).durations.at( 0 ) == 220000 );
+    const auto* plan = trace.Graph( 8 );
+    assert( plan && plan->passes.size() == 3 && plan->resources.size() == 4 && plan->FixedBytes() == 640 );
+    assert( plan->memorySamples.size() == 2 && plan->memorySamples.at( 45 ).localUsage == 2300 );
+    assert( plan->passes.at( 1 ).queue == "Compute" && plan->passes.at( 0 ).name == "First Pass" );
+    assert( plan->dependencies.count( 1 ) == 1 && plan->dependencies.find( 1 )->second == 7 );
+    assert( plan->uses.find( 1 )->second.resource == 4 && plan->barriers.find( 1 )->second.before == "DepthWrite" );
+    assert( frame.views.at( "Game View" ).after == 784 && frame.triangles.at( "Game View" ) == 9831 );
+    assert( frame.work.size() == 1 && frame.work.front().culling == "GPU SECTION" && frame.work.front().uploadBytes == 8192 );
+    assert( frame.passes.size() == 1 && frame.passes.front().first == "First Pass" );
+
+    // 追加情報の無い従来の保存形式も、同じ Frame 番号で GPU 時間を参照できる
+    tracyx::CueFrameTrace legacy;
+    legacy.Add( "GPU First Pass frame 12 0.125 ms" );
+    assert( legacy.Memory().empty() && legacy.Frame( 12 ).graphs.empty() );
+    assert( legacy.Frame( 12 ).passes.at( 0 ).second == 0.125 );
+}
+
 int main( int argc, char** argv )
 {
     using namespace tracyx;
+    CheckCueFrameTrace();
 
     if( argc == 2 )
     {
@@ -67,6 +152,13 @@ int main( int argc, char** argv )
     event.normalizedNs = 150;
     event.normalizedEndNs = 220;
     assert( frames.FindLinks( event ).size() == 2 );
+    // 時刻の逆転した Frame でも、区間の二分探索による取りこぼしを起こさない
+    {
+        FrameCorrelator unordered;
+        assert( unordered.AddFrame( { 3, process, 300, 400 } ) );
+        assert( unordered.AddFrame( { 2, process, 180, 280 } ) );
+        assert( unordered.FindLinks( event ).size() == 1 );
+    }
     event.normalizedEndNs.reset();
     event.normalizedNs.reset();
     event.normalizedNs = 190;
@@ -105,6 +197,12 @@ int main( int argc, char** argv )
     assert( diagnosis.candidates[0].kind == DiagnosticKind::QueueWait );
     assert( diagnosis.candidates[0].evidenceEventId == 5 && diagnosis.candidates[0].relatedEventId == 6 );
     assert( diagnosis.candidates[0].overlapNs == 70 );
+    assert( diagnosis.degradedQuality );
+    diagnosticSession.manifest.clockResidualNs = 0;
+    assert( !AnalyzeFrameDiagnostics( diagnosticSession, 0, 1 ).degradedQuality );
+    diagnosticSession.manifest.viewerDrops = 3;
+    assert( AnalyzeFrameDiagnostics( diagnosticSession, 0, 1 ).degradedQuality );
+    diagnosticSession.manifest.viewerDrops = 0;
     diagnosticSession.manifest.queueDrops = 1;
     assert( AnalyzeFrameDiagnostics( diagnosticSession, 0, 1 ).degradedQuality );
     diagnosticSession.events.erase( diagnosticSession.events.begin() + 1 );
@@ -142,11 +240,50 @@ int main( int argc, char** argv )
             after.events.push_back( gpu );
         }
     }
+    assert( !CompareSessions( before, after ).warnings.empty() );
+    before.manifest.clockResidualNs = after.manifest.clockResidualNs = 0;
     const auto comparison = CompareSessions( before, after );
     assert( comparison.frame.before.count == 100 && comparison.frame.after.p95Ns == 2'000'000 );
     assert( comparison.present.before.p95Ns == 95'000'000 && comparison.present.after.p99Ns == 198'000'000 );
     assert( comparison.gpuWork.p95ChangePercent == 100.0 );
     assert( comparison.warnings.empty() );
+    {
+        // 欠測とゼロ分母は比率なし。正しい実測の 0 ns は -100% と区別する
+        const auto missing = CompareSessions( before, {} );
+        assert( !missing.frame.p95ChangePercent && !missing.present.p99ChangePercent && !missing.gpuWork.p95ChangePercent );
+        assert( !CompareSessions( {}, after ).frame.p99ChangePercent );
+        assert( !CompareSessions( {}, {} ).present.p95ChangePercent );
+        Session zero = before;
+        for( auto& item : zero.events )
+        {
+            if( item.kind == EventKind::GpuWork ) item.normalizedEndNs = item.normalizedNs;
+        }
+        assert( !CompareSessions( zero, after ).gpuWork.p95ChangePercent );
+        assert( CompareSessions( before, zero ).gpuWork.p95ChangePercent == -100.0 );
+        assert( CompareSessions( before, before ).present.p99ChangePercent == 0.0 );
+        zero = before;
+        for( size_t i = 0; i < before.events.size(); ++i )
+        {
+            Event item = before.events[i];
+            if( item.kind == EventKind::FrameAnchor ) item.frameLinks.front().seriesId = 2;
+            if( item.kind == EventKind::Present ) item.swapChainId = 3;
+            if( item.kind == EventKind::GpuWork ) item.queueId = 4;
+            zero.events.push_back( item );
+        }
+        const auto ambiguous = CompareSessions( zero, after );
+        assert( ambiguous.frame.beforeIds.size() == 2 && !ambiguous.frame.p95ChangePercent );
+        assert( ambiguous.present.before.count == 0 && ambiguous.gpuWork.before.count == 0 );
+        ComparisonFilters filters;
+        filters.series.before = 2;
+        filters.swapChain.before = 3;
+        filters.queue.before = 4;
+        const auto selected = CompareSessions( zero, after, filters );
+        assert( selected.frame.before.count == 100 && selected.frame.p95ChangePercent == 100.0 );
+        assert( selected.present.before.count == 100 && selected.gpuWork.before.count == 100 );
+        assert( selected.warnings.empty() );
+        filters.queue.before = 100;
+        assert( !CompareSessions( zero, after, filters ).gpuWork.p95ChangePercent );
+    }
     after.manifest.captureMode = "Deep";
     after.manifest.queueDrops = 1;
     assert( CompareSessions( before, after ).warnings.size() == 2 );
@@ -273,10 +410,14 @@ int main( int argc, char** argv )
     assert( error == "Event count mismatch" );
     assert( SaveSession( directory, saved, error ) );
     assert( LoadSession( directory, loaded, error ) );
+    assert( !loaded.manifest.clockResidualNs );
+    saved.manifest.clockResidualNs = 0;
+    saved.manifest.viewerDrops = 5;
     const auto previousEventsFile = loaded.manifest.eventsFile;
     assert( SaveSession( directory, saved, error ) );
     assert( LoadSession( directory, loaded, error ) );
     assert( loaded.manifest.eventsFile != previousEventsFile );
+    assert( loaded.manifest.clockResidualNs == 0 && loaded.manifest.viewerDrops == 5 );
 #ifdef _WIN32
     const auto publishedEventsFile = loaded.manifest.eventsFile;
     {
@@ -315,8 +456,14 @@ int main( int argc, char** argv )
         std::filesystem::copy_options::overwrite_existing );
     auto legacy = manifestLine;
     legacy.erase( eventsField, tracyField - eventsField );
+    // 測定済みフラグと Viewer 受信欠落数を持たない旧記録の残差 0 は未測定とする
+    const std::string metadata = ",\"has_clock_residual\":1,\"viewer_drops\":5";
+    const auto metadataField = legacy.find( metadata );
+    assert( metadataField != std::string::npos );
+    legacy.erase( metadataField, metadata.size() );
     { std::ofstream output( directory / "session.json", std::ios::trunc ); output << legacy << '\n'; }
     assert( LoadSession( directory, loaded, error ) && loaded.manifest.eventsFile == "events.jsonl" );
+    assert( !loaded.manifest.clockResidualNs && loaded.manifest.viewerDrops == 0 );
     assert( SaveSession( directory, saved, error ) );
     assert( LoadSession( directory, loaded, error ) );
     const auto wire = ToWire( loaded.events[0] );
@@ -337,6 +484,34 @@ int main( int argc, char** argv )
     batch.events[0] = ToWire( loaded.events[0] );
     batch.events[0].eventId = 1;
     assert( ValidWireBatch( batch, process.processId ) );
+    {
+        auto stream = batch;
+        stream.qpcOrigin = 100;
+        const auto generation = LiveGeneration::Of( stream );
+        LiveWindow window;
+        std::vector<Event> events;
+        for( uint64_t i = 1; i <= 100; ++i )
+        {
+            stream.events[0].eventId = i;
+            stream.events[0].kind = static_cast<uint8_t>( i % 2 ? EventKind::FrameAnchor : EventKind::QueueSubmit );
+            window.Append( events, stream );
+            window.Append( events, stream );
+            window.Trim( events, 10 );
+        }
+        assert( events.size() == 10 && events.front().eventId == 91 );
+        assert( window.lastEvent == 100 && window.retired == 90 && window.anchors == 5 );
+        assert( generation == LiveGeneration::Of( stream ) );
+        ++stream.qpcOrigin;
+        assert( generation != LiveGeneration::Of( stream ) );
+        events.clear();
+        window = {};
+        stream.events[0].eventId = 1;
+        window.Append( events, stream );
+        assert( events.size() == 1 && window.lastEvent == 1 );
+        --stream.qpcOrigin;
+        ++stream.processStart100ns;
+        assert( generation != LiveGeneration::Of( stream ) );
+    }
     batch.events[0].processStart100ns++;
     assert( !ValidWireBatch( batch, process.processId ) );
     batch.events[0].processStart100ns--;
